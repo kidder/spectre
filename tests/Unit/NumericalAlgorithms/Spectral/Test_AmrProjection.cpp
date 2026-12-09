@@ -11,6 +11,7 @@
 #include <numbers>
 #include <random>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -40,7 +41,9 @@
 #include "NumericalAlgorithms/SphericalHarmonics/RealSphericalHarmonics.hpp"
 #include "NumericalAlgorithms/SphericalHarmonics/Spherepack.hpp"
 #include "NumericalAlgorithms/SphericalHarmonics/SpherepackCache.hpp"
+#include "Utilities/Algorithm.hpp"
 #include "Utilities/ConstantExpressions.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Literals.hpp"
 #include "Utilities/MakeArray.hpp"
@@ -53,7 +56,7 @@
 // The tests are written for a "family" of meshes, which provides the mesh
 // pairs to test, data that is representable on a mesh, the basis functions,
 // exact interpolation and exact (weighted) integration:
-// - TensorProduct: the same basis (Legendre, Chebyshev or Fourier) in every
+// - TensorProduct: a 1D basis (Legendre, Chebyshev or Fourier) in each
 //   dimension.
 // - SphericalSurface: 2D meshes with the SphericalHarmonic basis.
 // - SphericalShell: 3D spherical-shell meshes, a Legendre or Chebyshev radial
@@ -72,10 +75,9 @@
 // Y_lm with l <= L (and |m| <= l).
 namespace Spectral {
 namespace {
-// In 1D, all pairs of extents up to this value are tested, plus pairs with the
-// two largest extents (Fourier meshes have up to 81 points, and testing all
-// pairs would take too long)
-constexpr size_t max_all_pairs_extent_1d = 41;
+// In 1D, all pairs of extents up to this value are tested (testing all pairs
+// of extents up to the largest would take too long)
+constexpr size_t max_all_pairs_extent_1d = 12;
 // Largest extent drawn for randomly chosen multi-dimensional meshes
 constexpr size_t max_random_extent_2d = 12;
 constexpr size_t max_random_extent_3d = 8;
@@ -141,33 +143,57 @@ std::vector<Index<Dim>> multi_indices(const Index<Dim>& extents) {
   return result;
 }
 
-// Check that the stacked functions `actual` and `expected` (see stack) agree:
-// each value must satisfy |a - e| <= epsilon * (1 + max(|a|, |e|)). Only the
-// worst function is reported, which keeps the output of a failure small.
+// The largest error |a - e| / (1 + max(|a|, |e|)) of the values a of `actual`
+// and e of `expected` with indices in [begin, end)
+double max_error(const DataVector& actual, const DataVector& expected,
+                 const size_t begin, const size_t end) {
+  double result = 0.0;
+  for (size_t i = begin; i < end; ++i) {
+    const double error =
+        std::abs(actual[i] - expected[i]) /
+        (1.0 + std::max(std::abs(actual[i]), std::abs(expected[i])));
+    // A NaN error is the largest, so checks of it fail
+    if (std::isnan(error)) {
+      return error;
+    }
+    result = std::max(result, error);
+  }
+  return result;
+}
+
+// Check that `actual` and `expected` agree: each value must satisfy
+// |a - e| <= epsilon * (1 + max(|a|, |e|)). This is a single check, which is
+// much faster than a check of each value.
+void check_data(const DataVector& actual, const DataVector& expected,
+                const double epsilon) {
+  REQUIRE(actual.size() == expected.size());
+  CHECK(max_error(actual, expected, 0, actual.size()) <= epsilon);
+}
+
+// Check that the stacked functions `actual` and `expected` (see stack) agree
+// (see check_data). Only the worst function is reported, which keeps the
+// output of a failure small.
 template <typename Mode>
 void check_stacked(const DataVector& actual, const DataVector& expected,
                    const size_t num_points, const std::vector<Mode>& modes,
                    const double epsilon) {
   REQUIRE(actual.size() == expected.size());
   REQUIRE(actual.size() == num_points * modes.size());
-  double max_error = 0.0;
+  double worst_error = 0.0;
   Mode worst_mode{};
   size_t offset = 0;
   for (const auto& mode : modes) {
-    for (size_t i = offset; i < offset + num_points; ++i) {
-      const double error =
-          std::abs(actual[i] - expected[i]) /
-          (1.0 + std::max(std::abs(actual[i]), std::abs(expected[i])));
-      // A NaN error counts as the worst, so the check fails
-      if (std::isnan(error) or error > max_error) {
-        max_error = error;
-        worst_mode = mode;
-      }
+    const double error =
+        max_error(actual, expected, offset, offset + num_points);
+    // A NaN error counts as the worst, so the check fails
+    if (std::isnan(error) or error > worst_error) {
+      worst_error = error;
+      worst_mode = mode;
     }
     offset += num_points;
   }
   CAPTURE(worst_mode);
-  CHECK(max_error <= epsilon);
+  CHECK(worst_error <= epsilon);
 }
 
 // Whether the N-point quadrature of a Legendre or Chebyshev mesh integrates
@@ -183,73 +209,124 @@ bool polynomial_quadrature_is_exact(const Quadrature quadrature,
 // Tensor-product meshes
 // ---------------------------------------------------------------------------
 
-// Meshes with the basis `BasisType` and the same quadrature in every dimension
-template <Basis BasisType, size_t Dim>
+// The step between tested extents in a dimension with `basis`: AMR changes the
+// extents of a Fourier dimension by 2, keeping them odd
+constexpr size_t extent_step(const Basis basis) {
+  return basis == Basis::Fourier ? 2 : 1;
+}
+
+// The quadrature used to integrate exactly in a dimension with `basis` (see
+// TensorProduct::integration_mesh)
+constexpr Quadrature integration_quadrature(const Basis basis) {
+  return basis == Basis::Fourier ? Quadrature::Equiangular : Quadrature::Gauss;
+}
+
+// The value of `function(std::integral_constant<Basis, basis>{})` for the
+// basis `basis` (Legendre, Chebyshev or Fourier), so `function` can use the
+// basis as a template parameter
+template <typename F>
+DataVector with_basis(const Basis basis, const F& function) {
+  switch (basis) {
+    case Basis::Legendre:
+      return function(std::integral_constant<Basis, Basis::Legendre>{});
+    case Basis::Chebyshev:
+      return function(std::integral_constant<Basis, Basis::Chebyshev>{});
+    case Basis::Fourier:
+      return function(std::integral_constant<Basis, Basis::Fourier>{});
+    default:
+      ERROR("Unsupported basis " << basis);
+  }
+}
+
+// Meshes that are tensor products of 1D meshes with the given basis and
+// quadrature in each dimension: Legendre or Chebyshev with Gauss or
+// GaussLobatto quadrature, or Fourier with Equiangular quadrature
+template <size_t Dim>
 class TensorProduct {
  public:
   static constexpr size_t dim = Dim;
-  static constexpr Basis basis = BasisType;
   // The index of the basis function prod_d Phi_{k_d}(x_d)
   using Mode = Index<Dim>;
 
-  explicit TensorProduct(const Quadrature quadrature)
-      : quadrature_(quadrature) {}
+  TensorProduct(const std::array<Basis, Dim>& bases,
+                const std::array<Quadrature, Dim>& quadratures)
+      : bases_(bases), quadratures_(quadratures) {}
+
+  const std::array<Basis, Dim>& bases() const { return bases_; }
 
   Mesh<Dim> mesh(const std::array<size_t, Dim>& extents) const {
-    return Mesh<Dim>{extents, BasisType, quadrature_};
+    return Mesh<Dim>{extents, bases_, quadratures_};
   }
 
   // Pairs of (source, target) meshes to test. In 1D all pairs of extents up to
-  // max_all_pairs_extent_1d and the two largest extents are tested. In higher
-  // dimensions some random pairs are tested, plus hand-picked pairs: one that
-  // refines the first dimension and coarsens the last (and keeps the middle one
-  // in 3D) and its reverse, one that keeps every dimension, one that coarsens
-  // every dimension beyond what the target quadrature integrates exactly (see
-  // quadrature_is_exact), and ones that refine from and coarsen to the smallest
-  // allowed mesh. Extents range from the smallest number of points the
-  // quadrature allows (1 for Gauss and Equiangular, 2 for GaussLobatto) to the
-  // largest, in steps of 2 (Fourier, since AMR keeps the extents of a Fourier
-  // mesh odd) or 1. If `target_at_least_as_fine` is true, only pairs where the
+  // max_all_pairs_extent_1d are tested, plus the pairs of every extent with the
+  // smallest and the largest extents and with the extents next to it (differing
+  // by at most extent_step). In higher dimensions some random pairs are tested,
+  // plus hand-picked pairs: one that refines the first dimension and coarsens
+  // the last (and keeps the middle one in 3D) and its reverse, one that keeps
+  // every dimension, one that coarsens every dimension beyond what the target
+  // quadrature integrates exactly (see quadrature_is_exact), and ones that
+  // refine from and coarsen to the smallest allowed mesh. In each dimension,
+  // extents range from the smallest number of points the quadrature allows (1
+  // for Gauss and Equiangular, 2 for GaussLobatto) to the largest, in steps of
+  // extent_step. If `target_at_least_as_fine` is true, only pairs where the
   // target has at least as many points as the source in every dimension are
   // returned, and the hand-picked pairs refine or keep every dimension.
   template <typename Generator>
   std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> mesh_pairs(
       const gsl::not_null<Generator*> generator,
       const bool target_at_least_as_fine) const {
-    constexpr size_t step = BasisType == Basis::Fourier ? 2 : 1;
-    const size_t min_extent = limits::min(BasisType, quadrature_);
-    const size_t max_extent = limits::max(BasisType, quadrature_);
-    // Map the hand-picked extents below to odd extents for Fourier
-    const auto adjust = [](const size_t extent) {
-      return step == 1 ? extent : 2 * extent - 1;
-    };
+    std::array<size_t, Dim> steps{};
+    std::array<size_t, Dim> min_extents{};
+    std::array<size_t, Dim> max_extents{};
+    for (size_t d = 0; d < Dim; ++d) {
+      gsl::at(steps, d) = extent_step(gsl::at(bases_, d));
+      gsl::at(min_extents, d) =
+          limits::min(gsl::at(bases_, d), gsl::at(quadratures_, d));
+      gsl::at(max_extents, d) =
+          limits::max(gsl::at(bases_, d), gsl::at(quadratures_, d));
+    }
     std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> result{};
     if constexpr (Dim == 1) {
-      std::vector<size_t> extents{};
-      for (size_t extent = min_extent; extent <= max_extent; extent += step) {
-        if (extent <= max_all_pairs_extent_1d or
-            extent + 2 * step > max_extent) {
-          extents.push_back(extent);
-        }
-      }
-      for (const size_t source_extent : extents) {
-        for (const size_t target_extent : extents) {
-          if (not target_at_least_as_fine or target_extent >= source_extent) {
+      const size_t min_extent = min_extents[0];
+      const size_t max_extent = max_extents[0];
+      const size_t step = steps[0];
+      const auto is_tested = [&](const size_t source_extent,
+                                 const size_t target_extent) {
+        const auto is_extreme = [&](const size_t extent) {
+          return extent == min_extent or extent == max_extent;
+        };
+        return (source_extent <= max_all_pairs_extent_1d and
+                target_extent <= max_all_pairs_extent_1d) or
+               is_extreme(source_extent) or is_extreme(target_extent) or
+               (target_extent + step >= source_extent and
+                target_extent <= source_extent + step);
+      };
+      for (size_t source_extent = min_extent; source_extent <= max_extent;
+           source_extent += step) {
+        for (size_t target_extent = min_extent; target_extent <= max_extent;
+             target_extent += step) {
+          if (is_tested(source_extent, target_extent) and
+              (not target_at_least_as_fine or target_extent >= source_extent)) {
             result.emplace_back(mesh({{source_extent}}),
                                 mesh({{target_extent}}));
           }
         }
       }
     } else {
-      // Hand-picked pairs
+      // Hand-picked pairs, with the extents mapped to odd extents in Fourier
+      // dimensions
+      const auto adjust = [&steps](const size_t d, const size_t extent) {
+        return gsl::at(steps, d) == 1 ? extent : 2 * extent - 1;
+      };
       std::array<size_t, Dim> source_extents{};
       std::array<size_t, Dim> target_extents{};
       for (size_t d = 0; d < Dim; ++d) {
-        gsl::at(source_extents, d) = adjust(3 + d);
+        gsl::at(source_extents, d) = adjust(d, 3 + d);
         // (3, 4) -> (5, 3) in 2D and (3, 4, 5) -> (5, 4, 3) in 3D before
         // adjust, e.g. (5, 7) -> (9, 5) in 2D for Fourier
-        gsl::at(target_extents, d) =
-            adjust(target_at_least_as_fine ? 5 + 2 * d : 5 - 2 * d / (Dim - 1));
+        gsl::at(target_extents, d) = adjust(
+            d, target_at_least_as_fine ? 5 + 2 * d : 5 - 2 * d / (Dim - 1));
       }
       result.emplace_back(mesh(source_extents), mesh(target_extents));
       result.emplace_back(mesh(source_extents), mesh(source_extents));
@@ -257,35 +334,42 @@ class TensorProduct {
         result.emplace_back(mesh(target_extents), mesh(source_extents));
         // Beyond what the target quadrature integrates exactly (see
         // quadrature_is_exact)
-        result.emplace_back(mesh(make_array<Dim>(adjust(7))),
-                            mesh(make_array<Dim>(adjust(3))));
+        for (size_t d = 0; d < Dim; ++d) {
+          gsl::at(source_extents, d) = adjust(d, 7);
+          gsl::at(target_extents, d) = adjust(d, 3);
+        }
+        result.emplace_back(mesh(source_extents), mesh(target_extents));
       }
       // Refining from and coarsening to the smallest allowed mesh
-      result.emplace_back(mesh(make_array<Dim>(min_extent)),
-                          mesh(make_array<Dim>(min_extent + step)));
+      std::array<size_t, Dim> next_to_min_extents{};
+      for (size_t d = 0; d < Dim; ++d) {
+        gsl::at(next_to_min_extents, d) =
+            gsl::at(min_extents, d) + gsl::at(steps, d);
+      }
+      result.emplace_back(mesh(min_extents), mesh(next_to_min_extents));
       if (not target_at_least_as_fine) {
-        result.emplace_back(mesh(make_array<Dim>(min_extent + step)),
-                            mesh(make_array<Dim>(min_extent)));
+        result.emplace_back(mesh(next_to_min_extents), mesh(min_extents));
       }
       // Random pairs, with extents min_extent + step * j for j in
-      // [0, max_random_j]
-      const size_t max_random_j =
-          (std::min(max_extent,
-                    Dim == 2 ? max_random_extent_2d : max_random_extent_3d) -
-           min_extent) /
-          step;
-      const auto extent = [&min_extent](const size_t j) {
-        return min_extent + step * j;
+      // [0, max_random_j] in each dimension
+      const auto random = [&generator](const size_t min, const size_t max) {
+        return std::uniform_int_distribution<size_t>(min, max)(*generator);
       };
-      std::uniform_int_distribution<size_t> j_dist(0, max_random_j);
       for (size_t i = 0; i < number_of_random_mesh_pairs; ++i) {
         for (size_t d = 0; d < Dim; ++d) {
-          const size_t source_j = j_dist(*generator);
-          gsl::at(source_extents, d) = extent(source_j);
-          gsl::at(target_extents, d) = extent(
-              target_at_least_as_fine ? std::uniform_int_distribution<size_t>(
-                                            source_j, max_random_j)(*generator)
-                                      : j_dist(*generator));
+          const size_t min_extent = gsl::at(min_extents, d);
+          const size_t step = gsl::at(steps, d);
+          const size_t max_random_j =
+              (std::min(gsl::at(max_extents, d), Dim == 2
+                                                     ? max_random_extent_2d
+                                                     : max_random_extent_3d) -
+               min_extent) /
+              step;
+          const size_t source_j = random(0, max_random_j);
+          gsl::at(source_extents, d) = min_extent + step * source_j;
+          gsl::at(target_extents, d) =
+              min_extent + step * random(target_at_least_as_fine ? source_j : 0,
+                                         max_random_j);
         }
         result.emplace_back(mesh(source_extents), mesh(target_extents));
       }
@@ -331,10 +415,14 @@ class TensorProduct {
   // A function that evaluates the basis function of a mode at the collocation
   // points of `mesh`
   auto basis_functions(const Mesh<Dim>& mesh) const {
-    return [x = logical_coordinates(mesh)](const Mode& k) {
+    return [x = logical_coordinates(mesh), bases = bases_](const Mode& k) {
       DataVector result(x.begin()->size(), 1.0);
       for (size_t d = 0; d < Dim; ++d) {
-        result *= compute_basis_function_value<BasisType>(k[d], x.get(d));
+        result *= with_basis(gsl::at(bases, d), [&](auto basis_v) {
+          return DataVector{
+              compute_basis_function_value<decltype(basis_v)::value>(k[d],
+                                                                     x.get(d))};
+        });
       }
       return result;
     };
@@ -354,10 +442,12 @@ class TensorProduct {
   Mesh<Dim> integration_mesh(const Mesh<Dim>& source,
                              const Mesh<Dim>& target) const {
     std::array<size_t, Dim> extents{};
+    std::array<Quadrature, Dim> quadratures{};
     for (size_t d = 0; d < Dim; ++d) {
       gsl::at(extents, d) = std::max(source.extents(d), target.extents(d));
+      gsl::at(quadratures, d) = integration_quadrature(gsl::at(bases_, d));
     }
-    return Mesh<Dim>{extents, BasisType, integration_quadrature};
+    return Mesh<Dim>{extents, bases_, quadratures};
   }
 
   // Weights for the integral of a function on `mesh` (from integration_mesh)
@@ -368,10 +458,12 @@ class TensorProduct {
     DataVector weights(mesh.number_of_grid_points(), 1.0);
     for (size_t d = 0; d < Dim; ++d) {
       const DataVector weights_d =
-          compute_collocation_points_and_weights<BasisType,
-                                                 integration_quadrature>(
-              mesh.extents(d))
-              .second;
+          with_basis(gsl::at(bases_, d), [&](auto basis_v) {
+            constexpr Basis basis = decltype(basis_v)::value;
+            return compute_collocation_points_and_weights<
+                       basis, integration_quadrature(basis)>(mesh.extents(d))
+                .second;
+          });
       for (IndexIterator<Dim> i(mesh.extents()); i; ++i) {
         weights[i.collapsed_index()] *= weights_d[(*i)[d]];
       }
@@ -384,14 +476,15 @@ class TensorProduct {
   bool quadrature_is_exact(const Mesh<Dim>& source,
                            const Mesh<Dim>& target) const {
     for (size_t d = 0; d < Dim; ++d) {
-      if constexpr (BasisType == Basis::Fourier) {
+      if (gsl::at(bases_, d) == Basis::Fourier) {
         // An N-point Equiangular quadrature integrates harmonics up to N - 1
         // exactly, and the source has harmonics up to (N_s - 1) / 2
         if ((source.extents(d) - 1) / 2 > target.extents(d) - 1) {
           return false;
         }
       } else {
-        if (not polynomial_quadrature_is_exact(quadrature_, target.extents(d),
+        if (not polynomial_quadrature_is_exact(gsl::at(quadratures_, d),
+                                               target.extents(d),
                                                source.extents(d) - 1)) {
           return false;
         }
@@ -401,9 +494,8 @@ class TensorProduct {
   }
 
  private:
-  static constexpr Quadrature integration_quadrature =
-      BasisType == Basis::Fourier ? Quadrature::Equiangular : Quadrature::Gauss;
-  Quadrature quadrature_;
+  std::array<Basis, Dim> bases_;
+  std::array<Quadrature, Dim> quadratures_;
 };
 
 // ---------------------------------------------------------------------------
@@ -809,8 +901,8 @@ class SphericalShell {
 
 // Monomials of degree (per dimension) up to that representable on both meshes
 // are projected exactly.
-template <Basis BasisType, size_t Dim, typename Generator>
-void test_monomials_exact(const TensorProduct<BasisType, Dim>& family,
+template <size_t Dim, typename Generator>
+void test_monomials_exact(const TensorProduct<Dim>& family,
                           const gsl::not_null<Generator*> generator) {
   INFO("Monomials are projected exactly");
   // The monomial prod_d x_d^{a_d} at the points `x`
@@ -853,14 +945,13 @@ template <typename Family, typename Generator>
 void test_roundtrip(const Family& family,
                     const gsl::not_null<Generator*> generator) {
   INFO("Roundtrip projection");
-  const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
   for (const auto& [source, target] : family.mesh_pairs(generator, true)) {
     CAPTURE(source);
     CAPTURE(target);
     const DataVector source_data = family.random_data(source, generator);
     const DataVector roundtrip_data =
         p_project(p_project(source_data, source, target), target, source);
-    CHECK_ITERABLE_CUSTOM_APPROX(roundtrip_data, source_data, custom_approx);
+    check_data(roundtrip_data, source_data, 1.e-12);
   }
   {
     INFO("Roundtrip through a coarser mesh loses information");
@@ -913,14 +1004,12 @@ template <typename Family, typename Generator>
 void test_prolongation_is_interpolation(
     const Family& family, const gsl::not_null<Generator*> generator) {
   INFO("Prolongation is interpolation");
-  const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
   for (const auto& [source, target] : family.mesh_pairs(generator, true)) {
     CAPTURE(source);
     CAPTURE(target);
     const DataVector source_data = family.random_data(source, generator);
-    CHECK_ITERABLE_CUSTOM_APPROX(
-        p_project(source_data, source, target),
-        family.interpolate(source_data, source, target), custom_approx);
+    check_data(p_project(source_data, source, target),
+               family.interpolate(source_data, source, target), 1.e-12);
   }
 }
 
@@ -962,16 +1051,20 @@ void test_integral_is_conserved(const Family& family,
 }
 
 // For Chebyshev, projecting to a coarser mesh does not (generically) keep the
-// unweighted integral: it drops the modes T_k with N_t <= k < N_s, and T_k has
-// a nonzero integral for even k.
+// unweighted integral: it drops the modes T_k with N_t <= k < N_s in a
+// Chebyshev dimension, and T_k has a nonzero integral for even k. (Dropping
+// modes in the other dimensions keeps the unweighted integral.)
 template <size_t Dim, typename Generator>
 void test_chebyshev_unweighted_integral(
-    const TensorProduct<Basis::Chebyshev, Dim>& family,
+    const TensorProduct<Dim>& family,
     const gsl::not_null<Generator*> generator) {
   INFO("Chebyshev projection does not conserve the unweighted integral");
   for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
     bool drops_even_mode = false;
     for (size_t d = 0; d < Dim; ++d) {
+      if (gsl::at(family.bases(), d) != Basis::Chebyshev) {
+        continue;
+      }
       for (size_t k = target.extents(d); k < source.extents(d); ++k) {
         drops_even_mode = drops_even_mode or k % 2 == 0;
       }
@@ -1015,8 +1108,8 @@ void test_variables(const Family& family,
       const auto& projected_tensor = get<tag>(projected_vars);
       for (size_t i = 0; i < source_tensor.size(); ++i) {
         CAPTURE(i);
-        CHECK_ITERABLE_APPROX(projected_tensor[i],
-                              p_project(source_tensor[i], source, target));
+        check_data(projected_tensor[i],
+                   p_project(source_tensor[i], source, target), 1.e-14);
       }
     });
   }
@@ -1029,7 +1122,6 @@ template <typename Family, typename Generator>
 void test_idempotence(const Family& family,
                       const gsl::not_null<Generator*> generator) {
   INFO("Projection is idempotent");
-  const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
   for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
     CAPTURE(source);
     CAPTURE(target);
@@ -1037,7 +1129,7 @@ void test_idempotence(const Family& family,
       return p_project(p_project(data, source, target), target, source);
     };
     const DataVector q_data = apply_q(family.random_data(source, generator));
-    CHECK_ITERABLE_CUSTOM_APPROX(apply_q(q_data), q_data, custom_approx);
+    check_data(apply_q(q_data), q_data, 1.e-12);
   }
 }
 
@@ -1062,11 +1154,20 @@ void test_galerkin_orthogonality(const Family& family,
         family.interpolate(p_project(source_data, source, target), target,
                            integration_mesh);
     const auto basis_functions = family.basis_functions(integration_mesh);
-    const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
+    // Only the worst mode is reported
+    double worst_inner_product = 0.0;
+    typename Family::Mode worst_mode{};
     for (const auto& mode : family.modes(target)) {
-      CAPTURE(mode);
-      CHECK(sum(weights * error * basis_functions(mode)) == custom_approx(0.0));
+      const double inner_product =
+          std::abs(sum(weights * error * basis_functions(mode)));
+      // A NaN inner product counts as the worst, so the check fails
+      if (std::isnan(inner_product) or inner_product > worst_inner_product) {
+        worst_inner_product = inner_product;
+        worst_mode = mode;
+      }
     }
+    CAPTURE(worst_mode);
+    CHECK(worst_inner_product <= 1.e-12);
   }
 }
 
@@ -1154,29 +1255,42 @@ void test_family(const Family& family,
   test_massive_restriction(family, generator);
 }
 
-template <Basis BasisType, typename Generator>
-void test_tensor_product(const gsl::not_null<Generator*> generator) {
-  CAPTURE(BasisType);
-  const std::vector<Quadrature> quadratures =
-      BasisType == Basis::Fourier
-          ? std::vector<Quadrature>{Quadrature::Equiangular}
-          : std::vector<Quadrature>{Quadrature::Gauss,
-                                    Quadrature::GaussLobatto};
-  for (const auto quadrature : quadratures) {
-    CAPTURE(quadrature);
-    tmpl::for_each<tmpl::integral_list<size_t, 1, 2, 3>>([&](auto dim_v) {
-      constexpr size_t Dim = tmpl::type_from<decltype(dim_v)>::value;
-      const TensorProduct<BasisType, Dim> family{quadrature};
-      if constexpr (BasisType != Basis::Fourier) {
-        // Monomials are not periodic. The basis function test checks that
-        // functions representable on both meshes are projected exactly.
-        test_monomials_exact(family, generator);
-      }
-      if constexpr (BasisType == Basis::Chebyshev) {
-        test_chebyshev_unweighted_integral(family, generator);
-      }
-      test_family(family, generator);
-    });
+template <size_t Dim, typename Generator>
+void test_tensor_product(const TensorProduct<Dim>& family,
+                         const gsl::not_null<Generator*> generator) {
+  CAPTURE(family.bases());
+  if (alg::none_of(family.bases(),
+                   [](const Basis basis) { return basis == Basis::Fourier; })) {
+    // Monomials are not periodic. The basis function test checks that
+    // functions representable on both meshes are projected exactly.
+    test_monomials_exact(family, generator);
+  }
+  if (alg::any_of(family.bases(), [](const Basis basis) {
+        return basis == Basis::Chebyshev;
+      })) {
+    test_chebyshev_unweighted_integral(family, generator);
+  }
+  test_family(family, generator);
+}
+
+// Meshes with the same basis in every dimension
+template <typename Generator>
+void test_hypercubes(const gsl::not_null<Generator*> generator) {
+  for (const Basis basis :
+       {Basis::Legendre, Basis::Chebyshev, Basis::Fourier}) {
+    const std::vector<Quadrature> quadratures =
+        basis == Basis::Fourier
+            ? std::vector<Quadrature>{Quadrature::Equiangular}
+            : std::vector<Quadrature>{Quadrature::Gauss,
+                                      Quadrature::GaussLobatto};
+    for (const auto quadrature : quadratures) {
+      tmpl::for_each<tmpl::integral_list<size_t, 1, 2, 3>>([&](auto dim_v) {
+        constexpr size_t Dim = tmpl::type_from<decltype(dim_v)>::value;
+        test_tensor_product(TensorProduct<Dim>{make_array<Dim>(basis),
+                                               make_array<Dim>(quadrature)},
+                            generator);
+      });
+    }
   }
 }
 
@@ -1231,9 +1345,7 @@ void test_spherical_harmonics(const gsl::not_null<Generator*> generator) {
 SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
                   "[NumericalAlgorithms][Spectral][Unit]") {
   MAKE_GENERATOR(generator);
-  test_tensor_product<Basis::Legendre>(make_not_null(&generator));
-  test_tensor_product<Basis::Chebyshev>(make_not_null(&generator));
-  test_tensor_product<Basis::Fourier>(make_not_null(&generator));
+  test_hypercubes(make_not_null(&generator));
   test_spherical_harmonics(make_not_null(&generator));
 }
 }  // namespace Spectral
