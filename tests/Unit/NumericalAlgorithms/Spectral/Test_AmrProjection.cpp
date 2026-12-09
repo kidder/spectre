@@ -57,10 +57,11 @@
 // The tests are written for a "family" of meshes, which provides the mesh
 // pairs to test, data that is representable on a mesh, the basis functions,
 // exact interpolation and exact (weighted) integration:
-// - TensorProduct: a 1D basis (Legendre, Chebyshev or Fourier) in each
-//   dimension. This includes meshes with the same basis in every dimension,
-//   and the bases::annulus and bases::cylindrical_shell meshes, which have a
-//   Fourier angular dimension.
+// - TensorProduct: a 1D basis (Legendre, Chebyshev, Fourier or Cartoon) in
+//   each dimension. This includes meshes with the same basis in every
+//   dimension, the bases::annulus and bases::cylindrical_shell meshes, which
+//   have a Fourier angular dimension, and the bases::cartoon_sphere and
+//   bases::cartoon_cylinder meshes, which have Cartoon dimensions.
 // - SphericalSurface: 2D meshes with the SphericalHarmonic basis.
 // - SphericalShell: 3D spherical-shell meshes, a Legendre or Chebyshev radial
 //   dimension and SphericalHarmonic angular dimensions.
@@ -335,7 +336,9 @@ DataVector with_basis(const Basis basis, const F& function) {
 
 // Meshes that are tensor products of 1D meshes with the given basis and
 // quadrature in each dimension: Legendre or Chebyshev with Gauss or
-// GaussLobatto quadrature, or Fourier with Equiangular quadrature
+// GaussLobatto quadrature, or Fourier with Equiangular quadrature. Dimensions
+// with the Cartoon basis (with SphericalSymmetry or AxialSymmetry quadrature)
+// have a single point, and the functions on the mesh are constant in them.
 template <size_t Dim>
 class TensorProduct {
  public:
@@ -358,7 +361,8 @@ class TensorProduct {
   // smallest and the largest extents and with the extents next to it (differing
   // by at most extent_step). In higher dimensions some random pairs are tested,
   // plus hand-picked pairs: one that refines the first dimension and coarsens
-  // the last (and keeps the middle one in 3D) and its reverse, one that keeps
+  // the last (and keeps the middle one in 3D), skipping Cartoon dimensions,
+  // which always have a single point, and its reverse, one that keeps
   // every dimension, one that coarsens every dimension beyond what the target
   // quadrature integrates exactly (see quadrature_is_exact), and ones that
   // refine from and coarsen to the smallest allowed mesh. In each dimension,
@@ -410,18 +414,40 @@ class TensorProduct {
       }
     } else {
       // Hand-picked pairs, with the extents mapped to odd extents in Fourier
-      // dimensions
-      const auto adjust = [&steps](const size_t d, const size_t extent) {
-        return gsl::at(steps, d) == 1 ? extent : 2 * extent - 1;
+      // dimensions and clamped to the allowed extents (1 in Cartoon
+      // dimensions)
+      const auto adjust = [&](const size_t d, const size_t extent) {
+        return std::clamp(gsl::at(steps, d) == 1 ? extent : 2 * extent - 1,
+                          gsl::at(min_extents, d), gsl::at(max_extents, d));
       };
+      // The first pair refines the first dimension whose extent can change
+      // (not a Cartoon dimension) and coarsens the last one
+      size_t num_varying_dims = 0;
+      for (size_t d = 0; d < Dim; ++d) {
+        if (gsl::at(min_extents, d) < gsl::at(max_extents, d)) {
+          ++num_varying_dims;
+        }
+      }
       std::array<size_t, Dim> source_extents{};
       std::array<size_t, Dim> target_extents{};
+      size_t varying_dim = 0;
       for (size_t d = 0; d < Dim; ++d) {
-        gsl::at(source_extents, d) = adjust(d, 3 + d);
+        if (gsl::at(min_extents, d) == gsl::at(max_extents, d)) {
+          gsl::at(source_extents, d) = gsl::at(min_extents, d);
+          gsl::at(target_extents, d) = gsl::at(min_extents, d);
+          continue;
+        }
+        gsl::at(source_extents, d) = adjust(d, 3 + varying_dim);
         // (3, 4) -> (5, 3) in 2D and (3, 4, 5) -> (5, 4, 3) in 3D before
-        // adjust, e.g. (5, 7) -> (9, 5) in 2D for Fourier
-        gsl::at(target_extents, d) = adjust(
-            d, target_at_least_as_fine ? 5 + 2 * d : 5 - 2 * d / (Dim - 1));
+        // adjust, e.g. (5, 7) -> (9, 5) in 2D for Fourier and
+        // (3, 4, 1) -> (5, 3, 1) for a cartoon cylinder
+        gsl::at(target_extents, d) =
+            adjust(d, target_at_least_as_fine
+                          ? 5 + 2 * varying_dim
+                          : 5 - (num_varying_dims > 1
+                                     ? 2 * varying_dim / (num_varying_dims - 1)
+                                     : 0));
+        ++varying_dim;
       }
       result.emplace_back(mesh(source_extents), mesh(target_extents));
       result.emplace_back(mesh(source_extents), mesh(source_extents));
@@ -439,7 +465,8 @@ class TensorProduct {
       std::array<size_t, Dim> next_to_min_extents{};
       for (size_t d = 0; d < Dim; ++d) {
         gsl::at(next_to_min_extents, d) =
-            gsl::at(min_extents, d) + gsl::at(steps, d);
+            std::min(gsl::at(min_extents, d) + gsl::at(steps, d),
+                     gsl::at(max_extents, d));
       }
       result.emplace_back(mesh(min_extents), mesh(next_to_min_extents));
       if (not target_at_least_as_fine) {
@@ -488,8 +515,12 @@ class TensorProduct {
                          const Mesh<Dim>& target) const {
     std::array<Matrix, Dim> interpolation_matrices{};
     for (size_t d = 0; d < Dim; ++d) {
-      gsl::at(interpolation_matrices, d) = interpolation_matrix(
-          source.slice_through(d), collocation_points(target.slice_through(d)));
+      gsl::at(interpolation_matrices, d) =
+          gsl::at(bases_, d) == Basis::Cartoon
+              ? Matrix(1, 1, 1.0)
+              : interpolation_matrix(
+                    source.slice_through(d),
+                    collocation_points(target.slice_through(d)));
     }
     return apply_matrices(interpolation_matrices, data, source.extents());
   }
@@ -513,6 +544,10 @@ class TensorProduct {
     return [x = logical_coordinates(mesh), bases = bases_](const Mode& k) {
       DataVector result(x.begin()->size(), 1.0);
       for (size_t d = 0; d < Dim; ++d) {
+        if (gsl::at(bases, d) == Basis::Cartoon) {
+          // The only basis function in a Cartoon dimension is 1
+          continue;
+        }
         result *= with_basis(gsl::at(bases, d), [&](auto basis_v) {
           return DataVector{
               compute_basis_function_value<decltype(basis_v)::value>(k[d],
@@ -534,13 +569,17 @@ class TensorProduct {
   // - Fourier: both functions have harmonics up to (N - 1) / 2, and their
   //   product, with harmonics up to N - 1, is integrated exactly by the
   //   N-point Equiangular quadrature (exact up to harmonic N - 1).
+  // - Cartoon: both functions are constant.
   Mesh<Dim> integration_mesh(const Mesh<Dim>& source,
                              const Mesh<Dim>& target) const {
     std::array<size_t, Dim> extents{};
     std::array<Quadrature, Dim> quadratures{};
     for (size_t d = 0; d < Dim; ++d) {
       gsl::at(extents, d) = std::max(source.extents(d), target.extents(d));
-      gsl::at(quadratures, d) = integration_quadrature(gsl::at(bases_, d));
+      gsl::at(quadratures, d) =
+          gsl::at(bases_, d) == Basis::Cartoon
+              ? gsl::at(quadratures_, d)
+              : integration_quadrature(gsl::at(bases_, d));
     }
     return Mesh<Dim>{extents, bases_, quadratures};
   }
@@ -548,10 +587,16 @@ class TensorProduct {
   // Weights for the integral of a function on `mesh` (from integration_mesh)
   // times the weight function of the basis in every dimension: the tensor
   // product of the weights of the quadrature, which include the weight
-  // function. The weighted integral of `data` is `sum(weights * data)`.
+  // function. The weighted integral of `data` is `sum(weights * data)`. The
+  // projection treats a Cartoon dimension as a single point, so its weight is
+  // 1. (The volume element of the symmetry, e.g. r^2 for spherical symmetry,
+  // is not part of the weight, as for the Jacobian of any other mesh.)
   DataVector integration_weights(const Mesh<Dim>& mesh) const {
     DataVector weights(mesh.number_of_grid_points(), 1.0);
     for (size_t d = 0; d < Dim; ++d) {
+      if (gsl::at(bases_, d) == Basis::Cartoon) {
+        continue;
+      }
       const DataVector weights_d =
           with_basis(gsl::at(bases_, d), [&](auto basis_v) {
             constexpr Basis basis = decltype(basis_v)::value;
@@ -571,6 +616,10 @@ class TensorProduct {
   bool quadrature_is_exact(const Mesh<Dim>& source,
                            const Mesh<Dim>& target) const {
     for (size_t d = 0; d < Dim; ++d) {
+      if (gsl::at(bases_, d) == Basis::Cartoon) {
+        // Functions are constant in a Cartoon dimension
+        continue;
+      }
       if (gsl::at(bases_, d) == Basis::Fourier) {
         // An N-point Equiangular quadrature integrates harmonics up to N - 1
         // exactly, and the source has harmonics up to (N_s - 1) / 2
@@ -2049,6 +2098,23 @@ void test_annulus_and_cylindrical_shell(
   }
 }
 
+// Meshes with Cartoon dimensions, see bases::cartoon_sphere and
+// bases::cartoon_cylinder
+template <Basis I1Basis, typename Generator>
+void test_cartoon(const gsl::not_null<Generator*> generator) {
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    test_tensor_product(
+        TensorProduct<3>{bases::cartoon_sphere<I1Basis>,
+                         {{quadrature, Quadrature::SphericalSymmetry,
+                           Quadrature::SphericalSymmetry}}},
+        generator);
+    test_tensor_product(
+        TensorProduct<3>{bases::cartoon_cylinder<I1Basis>,
+                         {{quadrature, quadrature, Quadrature::AxialSymmetry}}},
+        generator);
+  }
+}
+
 template <Basis I1Basis, typename Generator>
 void test_spherical_shells(const gsl::not_null<Generator*> generator) {
   for (const auto radial_quadrature :
@@ -2193,6 +2259,8 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
       make_not_null(&generator));
   test_annulus_and_cylindrical_shell<Basis::Chebyshev>(
       make_not_null(&generator));
+  test_cartoon<Basis::Legendre>(make_not_null(&generator));
+  test_cartoon<Basis::Chebyshev>(make_not_null(&generator));
   test_spherical_harmonics(make_not_null(&generator));
   test_zernike_b2(make_not_null(&generator));
   test_zernike_b3(make_not_null(&generator));
