@@ -18,6 +18,7 @@
 #include "DataStructures/Matrix.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/CollocationPoints.hpp"
+#include "NumericalAlgorithms/Spectral/CollocationPointsAndWeights.hpp"
 #include "NumericalAlgorithms/Spectral/InterpolationMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/MaximumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
@@ -762,6 +763,116 @@ void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
   }
 }
 
+void project_zernike_b3_balls(const gsl::not_null<double*> result_data,
+                              const double* const source_data,
+                              const size_t num_components,
+                              const size_t source_n_r, const size_t target_n_r,
+                              const bool operand_is_massive) {
+  ASSERT(source_n_r >= 2 and target_n_r >= 2,
+         "A ZernikeB3 ball needs at least 2 radial points, got "
+             << source_n_r << " (source) and " << target_n_r << " (target).");
+  const size_t source_l_max = 2 * source_n_r - 2;
+  const size_t target_l_max = 2 * target_n_r - 2;
+  const ylm::Spherepack& ylm_source = ylm::get_spherepack_cache(source_l_max);
+  const ylm::Spherepack& ylm_target = ylm::get_spherepack_cache(target_l_max);
+  const size_t source_points_per_component =
+      source_n_r * ylm_source.physical_size();
+  const size_t target_points_per_component =
+      target_n_r * ylm_target.physical_size();
+  // The radial matrix for the angular degree l: it transforms to the Zernike
+  // modes R_n^l, keeps the modes both balls represent, and transforms back
+  std::vector<Matrix> radial_matrices{};
+  radial_matrices.reserve(target_l_max + 1);
+  for (size_t l = 0; l <= target_l_max; ++l) {
+    Matrix radial_matrix(target_n_r, source_n_r, 0.0);
+    if (l <= source_l_max) {
+      const Matrix& nodal_to_modal =
+          nodal_to_modal_matrix<Basis::ZernikeB3, Quadrature::GaussRadauUpper>(
+              source_n_r, l, source_l_max);
+      const Matrix& modal_to_nodal =
+          modal_to_nodal_matrix<Basis::ZernikeB3, Quadrature::GaussRadauUpper>(
+              target_n_r, l, target_l_max);
+      const size_t num_modes =
+          std::min(nodal_to_modal.rows(), modal_to_nodal.columns());
+      dgemm_('N', 'N', target_n_r, source_n_r, num_modes, 1.0,
+             modal_to_nodal.data(), modal_to_nodal.spacing(),
+             nodal_to_modal.data(), nodal_to_modal.spacing(), 0.0,
+             radial_matrix.data(), radial_matrix.spacing());
+    }
+    radial_matrices.push_back(std::move(radial_matrix));
+  }
+  // For massive operands, conjugate by the quadrature weights
+  const auto weights = [](const size_t n_r, const ylm::Spherepack& ylm) {
+    const DataVector& radial_weights =
+        compute_collocation_points_and_weights<Basis::ZernikeB3,
+                                               Quadrature::GaussRadauUpper>(n_r)
+            .second;
+    const std::vector<double>& angular_weights = ylm.integration_weights();
+    DataVector result(n_r * angular_weights.size());
+    for (size_t a = 0; a < angular_weights.size(); ++a) {
+      for (size_t i = 0; i < n_r; ++i) {
+        result[i + n_r * a] = radial_weights[i] * angular_weights[a];
+      }
+    }
+    return result;
+  };
+  const DataVector source_weights =
+      operand_is_massive ? weights(source_n_r, ylm_source) : DataVector{};
+  const DataVector target_weights =
+      operand_is_massive ? weights(target_n_r, ylm_target) : DataVector{};
+  const auto& target_modes = ylm::get_modes_by_degree_cache(target_l_max);
+  DataVector weighted_source(operand_is_massive ? source_points_per_component
+                                                : 0);
+  DataVector source_coefficients(ylm_source.spectral_size() * source_n_r);
+  DataVector restricted_coefficients(ylm_target.spectral_size() * source_n_r);
+  DataVector target_coefficients(ylm_target.spectral_size() * target_n_r);
+  for (size_t component = 0; component < num_components; ++component) {
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    const double* source_component =
+        source_data + component * source_points_per_component;
+    double* const result_component =
+        result_data.get() + component * target_points_per_component;
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    if (operand_is_massive) {
+      for (size_t i = 0; i < source_points_per_component; ++i) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        weighted_source[i] = source_component[i] / source_weights[i];
+      }
+      source_component = weighted_source.data();
+    }
+    // Angular transform at each radial point, and change of l_max
+    ylm_source.phys_to_spec_all_offsets(
+        make_not_null(source_coefficients.data()),
+        make_not_null(source_component), source_n_r);
+    ylm::Spherepack::prolong_or_restrict(
+        make_not_null(&restricted_coefficients), source_coefficients,
+        source_l_max, source_l_max, target_l_max, target_l_max, source_n_r);
+    // Radial projection of each angular mode, with the radial dimension
+    // varying fastest
+    target_coefficients = 0.0;
+    for (size_t l = 0; l <= target_l_max; ++l) {
+      const Matrix& radial_matrix = radial_matrices[l];
+      for (size_t k = target_modes.l_start[l]; k < target_modes.l_start[l + 1];
+           ++k) {
+        const size_t offset = target_modes.offsets[k];
+        dgemv_('N', target_n_r, source_n_r, 1.0, radial_matrix.data(),
+               radial_matrix.spacing(),
+               &restricted_coefficients[offset * source_n_r], 1, 0.0,
+               &target_coefficients[offset * target_n_r], 1);
+      }
+    }
+    ylm_target.spec_to_phys_all_offsets(
+        make_not_null(result_component),
+        make_not_null(target_coefficients.data()), target_n_r);
+    if (operand_is_massive) {
+      for (size_t i = 0; i < target_points_per_component; ++i) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        result_component[i] *= target_weights[i];
+      }
+    }
+  }
+}
+
 namespace {
 // Whether `mesh` is a ZernikeB2 disk (in its first two dimensions)
 template <size_t Dim>
@@ -853,6 +964,41 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
             num_radial_points, l_max_source, l_max_target, operand_is_massive);
       }
       return;
+    }
+  }
+  // Handle ZernikeB3 balls
+  if constexpr (Dim == 3) {
+    if (source_mesh.basis(0) == Basis::ZernikeB3) {
+      ASSERT(target_mesh.basis(0) == Basis::ZernikeB3,
+             "Both source and target meshes must be ZernikeB3 full-sphere "
+             "meshes, got source "
+                 << source_mesh << " and target " << target_mesh);
+      ASSERT(source_sizes == make_array<Dim>(SegmentSize::Full) and
+                 target_sizes == make_array<Dim>(SegmentSize::Full),
+             "ZernikeB3 balls don't support h-refinement, so the segment "
+             "sizes must be Full.");
+      ASSERT(source_mesh.extents(1) == 2 * source_mesh.extents(0) - 1 and
+                 source_mesh.extents(2) == 2 * source_mesh.extents(1) - 1 and
+                 target_mesh.extents(1) == 2 * target_mesh.extents(0) - 1 and
+                 target_mesh.extents(2) == 2 * target_mesh.extents(1) - 1,
+             "ZernikeB3 projection assumes (N_r, 2 N_r - 1, 4 N_r - 3) "
+             "points, got source "
+                 << source_mesh << " and target " << target_mesh);
+      if (source_mesh == target_mesh) {
+        *result = source;
+        return;
+      }
+      if constexpr (std::is_same_v<VectorType, DataVector>) {
+        project_zernike_b3_balls(make_not_null(result->data()), source.data(),
+                                 num_components, source_mesh.extents(0),
+                                 target_mesh.extents(0), operand_is_massive);
+        return;
+      } else {
+        ERROR(
+            "Projecting ZernikeB3 balls is only supported for real data. "
+            "Got source mesh "
+            << source_mesh << " and target mesh " << target_mesh);
+      }
     }
   }
   // Handle ZernikeB2 disks and full cylinders whose radial extent changes. The

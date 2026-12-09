@@ -67,6 +67,7 @@
 // - Disk: 2D ZernikeB2 disk meshes.
 // - FullCylinder: 3D ZernikeB2 full-cylinder meshes, a disk times a Legendre
 //   or Chebyshev dimension.
+// - FullSphere: 3D ZernikeB3 full-sphere (ball) meshes.
 //
 // The p-projection truncates (or zero-pads) the modes of the basis, so it is
 // the L2 projection with the weight function of the basis: w(x) = 1 for
@@ -209,6 +210,94 @@ bool polynomial_quadrature_is_exact(const Quadrature quadrature,
                                     const size_t num_points,
                                     const size_t degree) {
   return degree + (quadrature == Quadrature::Gauss ? 1 : 3) <= 2 * num_points;
+}
+
+// The matrix that interpolates functions that are linear combinations of
+// `modes` from `num_source_points` points to `num_target_points` points. It
+// computes the coefficients of the modes with the quadrature weights
+// `source_weights` (which must integrate products of two modes exactly) and
+// evaluates the modes at the target points. The basis functions are evaluated
+// at the source and target points with `source_basis_functions` and
+// `target_basis_functions`.
+template <typename Mode, typename SourceBasisFunctions,
+          typename TargetBasisFunctions>
+Matrix modal_interpolation_matrix(
+    const std::vector<Mode>& modes,
+    const SourceBasisFunctions& source_basis_functions,
+    const DataVector& source_weights,
+    const TargetBasisFunctions& target_basis_functions,
+    const size_t num_target_points) {
+  Matrix analysis(modes.size(), source_weights.size());
+  Matrix synthesis(num_target_points, modes.size());
+  for (size_t k = 0; k < modes.size(); ++k) {
+    const DataVector source_values = source_basis_functions(modes[k]);
+    const double norm_squared = sum(source_weights * square(source_values));
+    for (size_t b = 0; b < source_values.size(); ++b) {
+      analysis(k, b) = source_weights[b] * source_values[b] / norm_squared;
+    }
+    const DataVector target_values = target_basis_functions(modes[k]);
+    for (size_t a = 0; a < target_values.size(); ++a) {
+      synthesis(a, k) = target_values[a];
+    }
+  }
+  return synthesis * analysis;
+}
+
+// A random linear combination of `modes` at `num_points` points (evaluated
+// with `basis_functions`), for each of `num_slices` slices stored one after
+// the other
+template <typename Mode, typename BasisFunctions, typename Generator>
+DataVector random_modal_data(const std::vector<Mode>& modes,
+                             const BasisFunctions& basis_functions,
+                             const size_t num_points, const size_t num_slices,
+                             const gsl::not_null<Generator*> generator) {
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const auto coefficients = make_with_random_values<DataVector>(
+      generator, make_not_null(&dist), modes.size() * num_slices);
+  DataVector result(num_points * num_slices, 0.0);
+  for (size_t k = 0; k < modes.size(); ++k) {
+    const DataVector values = basis_functions(modes[k]);
+    for (size_t slice = 0; slice < num_slices; ++slice) {
+      for (size_t a = 0; a < num_points; ++a) {
+        result[a + num_points * slice] +=
+            coefficients[k + modes.size() * slice] * values[a];
+      }
+    }
+  }
+  return result;
+}
+
+// matrix * vector
+DataVector matrix_times_vector(const Matrix& matrix, const DataVector& vector) {
+  DataVector result(matrix.rows(), 0.0);
+  for (size_t j = 0; j < matrix.columns(); ++j) {
+    for (size_t i = 0; i < matrix.rows(); ++i) {
+      result[i] += matrix(i, j) * vector[j];
+    }
+  }
+  return result;
+}
+
+// View `data` as a matrix whose columns have fast_matrix.columns() values,
+// and return fast_matrix * data * trans(slow_matrix)
+DataVector apply_fast_and_slow_matrices(const Matrix& fast_matrix,
+                                        const DataVector& data,
+                                        const Matrix& slow_matrix) {
+  Matrix data_matrix(fast_matrix.columns(), slow_matrix.columns());
+  for (size_t j = 0; j < data_matrix.columns(); ++j) {
+    for (size_t i = 0; i < data_matrix.rows(); ++i) {
+      data_matrix(i, j) = data[i + data_matrix.rows() * j];
+    }
+  }
+  const Matrix result_matrix =
+      fast_matrix * data_matrix * blaze::trans(slow_matrix);
+  DataVector result(result_matrix.rows() * result_matrix.columns());
+  for (size_t j = 0; j < result_matrix.columns(); ++j) {
+    for (size_t i = 0; i < result_matrix.rows(); ++i) {
+      result[i + result_matrix.rows() * j] = result_matrix(i, j);
+    }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,10 +1092,9 @@ DataVector disk_weights(const Mesh<2>& disk) {
 }
 
 // The matrix that interpolates functions represented on `source` (see
-// disk_modes) from its collocation points to those of `target`. It computes
-// the coefficients of the modes with the quadrature of `source` (exact for
-// these functions, since it integrates products of two of them exactly), and
-// evaluates the modes at the target points.
+// disk_modes) from its collocation points to those of `target` (see
+// modal_interpolation_matrix). The quadrature of `source` integrates products
+// of two of these functions exactly.
 const Matrix& disk_interpolation_matrix(const Mesh<2>& source,
                                         const Mesh<2>& target) {
   static std::map<std::array<size_t, 4>, Matrix> cache{};
@@ -1014,48 +1102,15 @@ const Matrix& disk_interpolation_matrix(const Mesh<2>& source,
                                    target.extents(0), target.extents(1)}};
   auto it = cache.find(key);
   if (it == cache.end()) {
-    const auto modes = disk_modes(source);
-    const DataVector weights = disk_weights(source);
-    const auto source_basis_functions = disk_basis_functions(source);
-    const auto target_basis_functions = disk_basis_functions(target);
-    Matrix analysis(modes.size(), source.number_of_grid_points());
-    Matrix synthesis(target.number_of_grid_points(), modes.size());
-    for (size_t k = 0; k < modes.size(); ++k) {
-      const DataVector source_values = source_basis_functions(modes[k]);
-      const double norm_squared = sum(weights * square(source_values));
-      for (size_t b = 0; b < source_values.size(); ++b) {
-        analysis(k, b) = weights[b] * source_values[b] / norm_squared;
-      }
-      const DataVector target_values = target_basis_functions(modes[k]);
-      for (size_t a = 0; a < target_values.size(); ++a) {
-        synthesis(a, k) = target_values[a];
-      }
-    }
-    it = cache.emplace(key, Matrix(synthesis * analysis)).first;
+    it = cache
+             .emplace(key,
+                      modal_interpolation_matrix(
+                          disk_modes(source), disk_basis_functions(source),
+                          disk_weights(source), disk_basis_functions(target),
+                          target.number_of_grid_points()))
+             .first;
   }
   return it->second;
-}
-
-// View `data` as a matrix whose columns have fast_matrix.columns() values,
-// and return fast_matrix * data * trans(slow_matrix)
-DataVector apply_fast_and_slow_matrices(const Matrix& fast_matrix,
-                                        const DataVector& data,
-                                        const Matrix& slow_matrix) {
-  Matrix data_matrix(fast_matrix.columns(), slow_matrix.columns());
-  for (size_t j = 0; j < data_matrix.columns(); ++j) {
-    for (size_t i = 0; i < data_matrix.rows(); ++i) {
-      data_matrix(i, j) = data[i + data_matrix.rows() * j];
-    }
-  }
-  const Matrix result_matrix =
-      fast_matrix * data_matrix * blaze::trans(slow_matrix);
-  DataVector result(result_matrix.rows() * result_matrix.columns());
-  for (size_t j = 0; j < result_matrix.columns(); ++j) {
-    for (size_t i = 0; i < result_matrix.rows(); ++i) {
-      result[i + result_matrix.rows() * j] = result_matrix(i, j);
-    }
-  }
-  return result;
 }
 
 // A random linear combination of the modes of `disk` at its collocation
@@ -1063,23 +1118,8 @@ DataVector apply_fast_and_slow_matrices(const Matrix& fast_matrix,
 template <typename Generator>
 DataVector random_disk_data(const Mesh<2>& disk, const size_t num_disks,
                             const gsl::not_null<Generator*> generator) {
-  std::uniform_real_distribution<double> dist(-1.0, 1.0);
-  const auto modes = disk_modes(disk);
-  const auto basis_functions = disk_basis_functions(disk);
-  const size_t num_points = disk.number_of_grid_points();
-  const auto coefficients = make_with_random_values<DataVector>(
-      generator, make_not_null(&dist), modes.size() * num_disks);
-  DataVector result(num_points * num_disks, 0.0);
-  for (size_t k = 0; k < modes.size(); ++k) {
-    const DataVector values = basis_functions(modes[k]);
-    for (size_t slice = 0; slice < num_disks; ++slice) {
-      for (size_t a = 0; a < num_points; ++a) {
-        result[a + num_points * slice] +=
-            coefficients[k + modes.size() * slice] * values[a];
-      }
-    }
-  }
-  return result;
+  return random_modal_data(disk_modes(disk), disk_basis_functions(disk),
+                           disk.number_of_grid_points(), num_disks, generator);
 }
 
 // A random disk with up to `max_num_radial_points` radial points, with at
@@ -1344,6 +1384,253 @@ class FullCylinder {
 
  private:
   Quadrature third_quadrature_;
+};
+
+// ---------------------------------------------------------------------------
+// ZernikeB3 full-sphere (ball) meshes
+// ---------------------------------------------------------------------------
+
+// The basis function R_n^l(r) Y_lm(theta, phi) on a ball, as (n, l, m), where
+// R_n^l are the Zernike radial polynomials and Y_lm the real spherical
+// harmonics (see ylm_values)
+using BallMode = std::tuple<size_t, size_t, int>;
+
+// Balls with up to this number of radial points are tested
+constexpr size_t max_tested_radial_extent_ball = 7;
+
+// The ball with N_r radial points, and 2 N_r - 1 colatitudinal and 4 N_r - 3
+// longitudinal points (as required by IsValidDgMesh)
+Mesh<3> ball_mesh(const size_t num_radial_points) {
+  return Mesh<3>{{{num_radial_points, 2 * num_radial_points - 1,
+                   4 * num_radial_points - 3}},
+                 bases::full_sphere,
+                 {{Quadrature::GaussRadauUpper, Quadrature::Gauss,
+                   Quadrature::Equiangular}}};
+}
+
+// The highest radial and angular mode of a ball with N_r radial points,
+// L = 2 N_r - 2, so the angular points are those of the spherical-surface mesh
+// with l_max = L
+size_t max_ball_mode(const Mesh<3>& ball) { return 2 * ball.extents(0) - 2; }
+
+static_assert(2 * max_tested_radial_extent_ball - 2 <= max_tested_l_surface,
+              "ylm_values must provide the spherical harmonics of the balls");
+
+// The modes a ball represents: l <= L, |m| <= l and n = l, l + 2, ... <= L
+std::vector<BallMode> ball_modes(const Mesh<3>& ball) {
+  std::vector<BallMode> result{};
+  for (const auto& [l, m] : ylm_modes(max_ball_mode(ball))) {
+    for (size_t n = l; n <= max_ball_mode(ball); n += 2) {
+      result.emplace_back(n, l, m);
+    }
+  }
+  return result;
+}
+
+// The modes of the largest tested ball, which include the modes of all tested
+// balls
+const std::vector<BallMode>& all_ball_modes() {
+  static const std::vector<BallMode> modes =
+      ball_modes(ball_mesh(max_tested_radial_extent_ball));
+  return modes;
+}
+
+// The index of `mode` in all_ball_modes()
+size_t ball_mode_index(const BallMode& mode) {
+  static const std::map<BallMode, size_t> indices = [] {
+    std::map<BallMode, size_t> result{};
+    for (size_t k = 0; k < all_ball_modes().size(); ++k) {
+      result.emplace(all_ball_modes()[k], k);
+    }
+    return result;
+  }();
+  return indices.at(mode);
+}
+
+// The values of all_ball_modes() at the collocation points of `ball`, one
+// column per mode. The basis functions are computed from the Zernike radial
+// polynomials and the spherical harmonics of ylm_values, independently of the
+// matrices and the Spherepack transforms the projection uses.
+const Matrix& ball_mode_values(const Mesh<3>& ball) {
+  static std::map<size_t, Matrix> cache{};
+  auto it = cache.find(ball.extents(0));
+  if (it == cache.end()) {
+    const DataVector xi = collocation_points(ball.slice_through(0));
+    const Matrix& y = ylm_values(max_ball_mode(ball));
+    Matrix values(ball.number_of_grid_points(), all_ball_modes().size());
+    for (size_t k = 0; k < all_ball_modes().size(); ++k) {
+      const auto& [n, l, m] = all_ball_modes()[k];
+      const DataVector radial =
+          compute_basis_function_value<Basis::ZernikeB3>(n, l, xi);
+      const size_t ylm_index = ylm_mode_index({l, m});
+      for (size_t a = 0; a < y.rows(); ++a) {
+        for (size_t i = 0; i < xi.size(); ++i) {
+          values(i + xi.size() * a, k) = radial[i] * y(a, ylm_index);
+        }
+      }
+    }
+    it = cache.emplace(ball.extents(0), std::move(values)).first;
+  }
+  return it->second;
+}
+
+// Evaluates the basis function of a mode at the collocation points of a ball.
+//
+// This is a named class rather than a lambda for the same reason as
+// DiskBasisFunctions.
+class BallBasisFunctions {
+ public:
+  explicit BallBasisFunctions(const Mesh<3>& ball)
+      : values_(&ball_mode_values(ball)) {}
+
+  DataVector operator()(const BallMode& mode) const {
+    const size_t k = ball_mode_index(mode);
+    DataVector result(values_->rows());
+    for (size_t a = 0; a < values_->rows(); ++a) {
+      result[a] = (*values_)(a, k);
+    }
+    return result;
+  }
+
+ private:
+  // Points into the cache of ball_mode_values, which outlives this object
+  const Matrix* values_;
+};
+
+// A function that evaluates the basis function of a mode at the collocation
+// points of `ball` (see BallBasisFunctions)
+BallBasisFunctions ball_basis_functions(const Mesh<3>& ball) {
+  return BallBasisFunctions{ball};
+}
+
+// The quadrature weights of `ball` for the integral over the ball
+DataVector ball_weights(const Mesh<3>& ball) {
+  const DataVector radial_weights =
+      compute_collocation_points_and_weights<Basis::ZernikeB3,
+                                             Quadrature::GaussRadauUpper>(
+          ball.extents(0))
+          .second;
+  const DataVector angular_weights =
+      spherical_surface_weights(max_ball_mode(ball));
+  DataVector weights(ball.number_of_grid_points());
+  for (size_t a = 0; a < angular_weights.size(); ++a) {
+    for (size_t i = 0; i < radial_weights.size(); ++i) {
+      weights[i + radial_weights.size() * a] =
+          radial_weights[i] * angular_weights[a];
+    }
+  }
+  return weights;
+}
+
+// The matrix that computes the coefficients of all_ball_modes() of a function
+// represented on `ball` (see ball_modes) from its values at the collocation
+// points, with the quadrature of `ball`. This is exact, because the quadrature
+// integrates products of two of these functions exactly. The rows of the modes
+// the ball doesn't represent are zero.
+const Matrix& ball_analysis_matrix(const Mesh<3>& ball) {
+  static std::map<size_t, Matrix> cache{};
+  auto it = cache.find(ball.extents(0));
+  if (it == cache.end()) {
+    const Matrix& values = ball_mode_values(ball);
+    const DataVector weights = ball_weights(ball);
+    Matrix analysis(all_ball_modes().size(), ball.number_of_grid_points(), 0.0);
+    for (const auto& mode : ball_modes(ball)) {
+      const size_t k = ball_mode_index(mode);
+      double norm_squared = 0.0;
+      for (size_t b = 0; b < weights.size(); ++b) {
+        norm_squared += weights[b] * square(values(b, k));
+      }
+      for (size_t b = 0; b < weights.size(); ++b) {
+        analysis(k, b) = weights[b] * values(b, k) / norm_squared;
+      }
+    }
+    it = cache.emplace(ball.extents(0), std::move(analysis)).first;
+  }
+  return it->second;
+}
+
+// 3D ZernikeB3 full-sphere (ball) meshes, see bases::full_sphere
+class FullSphere {
+ public:
+  static constexpr size_t dim = 3;
+  using Mode = BallMode;
+
+  // All pairs of balls with up to max_tested_radial_extent_ball radial points
+  template <typename Generator>
+  static std::vector<std::pair<Mesh<3>, Mesh<3>>> mesh_pairs(
+      const gsl::not_null<Generator*> /*generator*/,
+      const bool target_at_least_as_fine) {
+    std::vector<std::pair<Mesh<3>, Mesh<3>>> result{};
+    const size_t min_extent =
+        limits::min(Basis::ZernikeB3, Quadrature::GaussRadauUpper);
+    for (size_t source = min_extent; source <= max_tested_radial_extent_ball;
+         ++source) {
+      for (size_t target = min_extent; target <= max_tested_radial_extent_ball;
+           ++target) {
+        if (not target_at_least_as_fine or target >= source) {
+          result.emplace_back(ball_mesh(source), ball_mesh(target));
+        }
+      }
+    }
+    return result;
+  }
+
+  // Not every set of values at the grid points is representable on the ball,
+  // so this is a random linear combination of the modes.
+  template <typename Generator>
+  static DataVector random_data(const Mesh<3>& mesh,
+                                const gsl::not_null<Generator*> generator) {
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    const auto modes = ball_modes(mesh);
+    const auto random_coefficients = make_with_random_values<DataVector>(
+        generator, make_not_null(&dist), modes.size());
+    DataVector coefficients(all_ball_modes().size(), 0.0);
+    for (size_t k = 0; k < modes.size(); ++k) {
+      coefficients[ball_mode_index(modes[k])] = random_coefficients[k];
+    }
+    return matrix_times_vector(ball_mode_values(mesh), coefficients);
+  }
+
+  // Computes the coefficients of the modes on `source`, and evaluates the
+  // modes at the points of `target`
+  static DataVector interpolate(const DataVector& data, const Mesh<3>& source,
+                                const Mesh<3>& target) {
+    return matrix_times_vector(
+        ball_mode_values(target),
+        matrix_times_vector(ball_analysis_matrix(source), data));
+  }
+
+  static std::vector<Mode> modes(const Mesh<3>& mesh) {
+    return ball_modes(mesh);
+  }
+
+  static bool represents(const Mesh<3>& mesh, const Mode& mode) {
+    return std::get<0>(mode) <= max_ball_mode(mesh);
+  }
+
+  static auto basis_functions(const Mesh<3>& mesh) {
+    return ball_basis_functions(mesh);
+  }
+
+  // Integrals over the ball of products of two functions represented on a
+  // ball are computed exactly by its quadrature, and the functions are
+  // represented exactly on the ball with more points
+  static Mesh<3> integration_mesh(const Mesh<3>& source,
+                                  const Mesh<3>& target) {
+    return ball_mesh(std::max(source.extents(0), target.extents(0)));
+  }
+
+  static DataVector integration_weights(const Mesh<3>& mesh) {
+    return ball_weights(mesh);
+  }
+
+  // Only the l = 0 modes contribute to the integral, as for the disk (see
+  // disk_quadrature_is_exact), and the angular quadrature integrates the
+  // spherical harmonics with l <= 2 L exactly
+  static bool quadrature_is_exact(const Mesh<3>& source,
+                                  const Mesh<3>& target) {
+    return max_ball_mode(source) <= 2 * max_ball_mode(target);
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -1857,6 +2144,44 @@ void test_zernike_b2(const gsl::not_null<Generator*> generator) {
   test_full_cylinders<Basis::Legendre>(generator);
   test_full_cylinders<Basis::Chebyshev>(generator);
 }
+template <typename Generator>
+void test_zernike_b3(const gsl::not_null<Generator*> generator) {
+  CAPTURE(Basis::ZernikeB3);
+  // Sanity checks of the reference basis functions and weights, which are
+  // computed independently of the projection code
+  for (size_t num_radial_points =
+           limits::min(Basis::ZernikeB3, Quadrature::GaussRadauUpper);
+       num_radial_points <= max_tested_radial_extent_ball;
+       ++num_radial_points) {
+    const Mesh<3> ball = ball_mesh(num_radial_points);
+    CAPTURE(ball);
+    const DataVector weights = ball_weights(ball);
+    CHECK(sum(weights) == approx(4.0 * std::numbers::pi / 3.0));
+    // The radial basis functions R_n^l with the same l are orthogonal with
+    // the radial quadrature, since it integrates their products exactly. With
+    // the orthogonality of the Y_lm under the angular quadrature (checked for
+    // the spherical-surface meshes), the modes are orthogonal.
+    const auto [xi, radial_weights] = compute_collocation_points_and_weights<
+        Basis::ZernikeB3, Quadrature::GaussRadauUpper>(num_radial_points);
+    double max_error = 0.0;
+    for (size_t l = 0; l <= max_ball_mode(ball); ++l) {
+      for (size_t n = l; n <= max_ball_mode(ball); n += 2) {
+        const DataVector r_n =
+            compute_basis_function_value<Basis::ZernikeB3>(n, l, xi);
+        for (size_t n2 = l; n2 < n; n2 += 2) {
+          const DataVector r_n2 =
+              compute_basis_function_value<Basis::ZernikeB3>(n2, l, xi);
+          max_error = std::max(
+              max_error, std::abs(sum(radial_weights * r_n * r_n2)) /
+                             std::sqrt(sum(radial_weights * square(r_n)) *
+                                       sum(radial_weights * square(r_n2))));
+        }
+      }
+    }
+    CHECK(max_error < 1.e-13);
+  }
+  test_family(FullSphere{}, generator);
+}
 }  // namespace
 
 // [[TimeOut, 10]]
@@ -1870,5 +2195,6 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
       make_not_null(&generator));
   test_spherical_harmonics(make_not_null(&generator));
   test_zernike_b2(make_not_null(&generator));
+  test_zernike_b3(make_not_null(&generator));
 }
 }  // namespace Spectral

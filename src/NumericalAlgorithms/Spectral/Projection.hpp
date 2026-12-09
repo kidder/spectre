@@ -168,6 +168,33 @@ void project_zernike_b2_disks(gsl::not_null<double*> result_data,
                               size_t target_n_r, size_t target_n_phi,
                               bool operand_is_massive);
 
+/*!
+ * \brief Change the resolution of data on `num_components` ZernikeB3 balls,
+ * stored one after the other, from `source_n_r` to `target_n_r` radial points.
+ * \see Spectral::project() for the higher-level interface to call this.
+ *
+ * A ball with \f$N_r\f$ radial points has \f$L + 1\f$ (Gauss) colatitudinal
+ * and \f$2 L + 1\f$ (Equiangular) longitudinal points, where
+ * \f$L = 2 N_r - 2\f$, with the radial dimension varying fastest. It
+ * represents the functions \f$R_n^\ell(r) Y_{\ell m}(\theta, \phi)\f$ with
+ * \f$n = \ell, \ell + 2, \ldots \leq L\f$, where \f$R_n^\ell\f$ are the
+ * Zernike radial polynomials. The projection transforms to these modes with
+ * the quadrature of the source ball (using Spherepack in the angular
+ * dimensions), keeps the modes the target ball represents (or zero-pads), and
+ * transforms back on the target ball. This is the L2 projection with the
+ * volume element of the ball.
+ *
+ * For massive operands (`operand_is_massive == true`) the projection is
+ * conjugated by the diagonal matrices \f$W\f$ of quadrature weights,
+ * \f$W_\mathrm{target} P W_\mathrm{source}^{-1}\f$, which is the transpose
+ * of the projection from the target to the source ball (see
+ * project_spherical_harmonics()).
+ */
+void project_zernike_b3_balls(gsl::not_null<double*> result_data,
+                              const double* source_data, size_t num_components,
+                              size_t source_n_r, size_t target_n_r,
+                              bool operand_is_massive);
+
 /// @{
 /*!
  * \brief Project volume data from `source_mesh` to `target_mesh`, writing the
@@ -176,7 +203,8 @@ void project_zernike_b2_disks(gsl::not_null<double*> result_data,
  * This is the unified entry point for projection regardless of basis. It
  * handles tensor-product meshes, spherical-shell meshes (Legendre radial
  * dimension plus `SphericalHarmonic` angular dimensions with
- * `m_max == l_max`) and ZernikeB2 disk and full-cylinder meshes:
+ * `m_max == l_max`), ZernikeB2 disk and full-cylinder meshes and ZernikeB3
+ * full-sphere meshes:
  * - For tensor-product meshes it delegates to the per-dimension projection
  *   matrices above.
  * - For spherical-shell meshes it projects the radial dimension with the 1D
@@ -191,6 +219,7 @@ void project_zernike_b2_disks(gsl::not_null<double*> result_data,
  *   extent of the disk changes, the tensor-product projection is used: it
  *   agrees with project_zernike_b2_disks() for functions represented on the
  *   disk, and keeps the radial values at each angular mode.
+ * - For ZernikeB3 full-sphere (ball) meshes it uses project_zernike_b3_balls().
  *
  * `source_sizes` and `target_sizes` carry h-refinement information (which
  * portion of an element the source/target cover); pass `Full` in every
