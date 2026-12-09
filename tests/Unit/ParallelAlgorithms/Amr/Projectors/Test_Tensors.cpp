@@ -24,6 +24,8 @@
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Parity.hpp"
+#include "NumericalAlgorithms/Spectral/ParityFromSymmetry.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "ParallelAlgorithms/Amr/Projectors/Mesh.hpp"
 #include "ParallelAlgorithms/Amr/Projectors/Tensors.hpp"
@@ -252,6 +254,65 @@ void test_nonuniform_join() {
   CHECK_ITERABLE_CUSTOM_APPROX(db::get<Tag2<Dim>>(box),
                                get<Tag2<Dim>>(parent_data), custom_approx);
 }
+
+// A tensor on a mesh with a ZernikeB1 first dimension: components that are
+// even in x are even polynomials of degree 4 in the radius r and odd
+// components are odd polynomials of degree 3, which meshes with at least 3
+// points represent exactly (with N points, even functions up to degree 2 N - 2
+// and odd ones up to degree 2 N - 3)
+template <typename TensorType>
+TensorType make_tensor_with_parity(const Mesh<3>& mesh,
+                                   const double tensor_scale) {
+  // The logical coordinate is in [-1, 1] and r in [0, 1]
+  const DataVector r = 0.5 * (get<0>(logical_coordinates(mesh)) + 1.0);
+  constexpr auto parities = Spectral::make_component_parity_array<TensorType>();
+  TensorType result{mesh.number_of_grid_points()};
+  for (size_t i = 0; i < result.size(); ++i) {
+    result[i] = (tensor_scale + static_cast<double>(i)) *
+                (gsl::at(parities, i) == Spectral::Parity::Even
+                     ? f(DataVector{square(r)}, {{0.75, -1.75, 2.75}})
+                     : DataVector{r * (0.5 - 1.5 * square(r))});
+  }
+  return result;
+}
+
+// p-refinement of a mesh with a ZernikeB1 first dimension, whose projection
+// depends on the parity of each tensor component
+void test_p_refine_zernike_b1() {
+  const ElementId<3> element_id{0};
+  const Element<3> element{element_id, DirectionMap<3, Neighbors<3>>{},
+                           domain::topologies::cartoon_sphere_inner};
+  const auto make_mesh = [](const size_t num_radial_points) {
+    return Mesh<3>{{{num_radial_points, 1, 1}},
+                   Spectral::bases::cartoon_sphere_inner,
+                   Spectral::quadratures::cartoon_sphere_inner};
+  };
+  for (const auto& [old_mesh, new_mesh] :
+       {std::pair{make_mesh(4), make_mesh(3)},
+        std::pair{make_mesh(3), make_mesh(5)}}) {
+    CAPTURE(old_mesh);
+    CAPTURE(new_mesh);
+    auto box = db::create<
+        db::AddSimpleTags<domain::Tags::Mesh<3>, domain::Tags::Element<3>, Tag0,
+                          Tag1<3>, Tag2<3>>>(
+        new_mesh, element,
+        make_tensor_with_parity<typename Tag0::type>(old_mesh, 1.0),
+        make_tensor_with_parity<typename Tag1<3>::type>(old_mesh, 4.0),
+        make_tensor_with_parity<typename Tag2<3>::type>(old_mesh, 8.0));
+    db::mutate_apply<
+        amr::projectors::ProjectTensors<3, tmpl::list<Tag0, Tag1<3>, Tag2<3>>>>(
+        make_not_null(&box), std::make_pair(old_mesh, element));
+    CHECK_ITERABLE_APPROX(
+        db::get<Tag0>(box),
+        make_tensor_with_parity<typename Tag0::type>(new_mesh, 1.0));
+    CHECK_ITERABLE_APPROX(
+        db::get<Tag1<3>>(box),
+        make_tensor_with_parity<typename Tag1<3>::type>(new_mesh, 4.0));
+    CHECK_ITERABLE_APPROX(
+        db::get<Tag2<3>>(box),
+        make_tensor_with_parity<typename Tag2<3>::type>(new_mesh, 8.0));
+  }
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Amr.Projectors.Tensors", "[ParallelAlgorithms][Unit]") {
@@ -262,6 +323,7 @@ SPECTRE_TEST_CASE("Unit.Amr.Projectors.Tensors", "[ParallelAlgorithms][Unit]") {
   test_p_refine<1>();
   test_p_refine<2>();
   test_p_refine<3>();
+  test_p_refine_zernike_b1();
   test_h_refine<1>();
   test_h_refine<2>();
   test_h_refine<3>();

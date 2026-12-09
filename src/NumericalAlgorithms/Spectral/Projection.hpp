@@ -6,14 +6,19 @@
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <tuple>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Matrix.hpp"
 #include "DataStructures/Variables.hpp"
+#include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Parity.hpp"
+#include "NumericalAlgorithms/Spectral/ParityFromSymmetry.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/TypeTraits/IsA.hpp"
 
 namespace Spectral {
 /// Determine whether data needs to be projected between a child mesh and its
@@ -203,8 +208,8 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  * This is the unified entry point for projection regardless of basis. It
  * handles tensor-product meshes, spherical-shell meshes (Legendre radial
  * dimension plus `SphericalHarmonic` angular dimensions with
- * `m_max == l_max`), ZernikeB2 disk and full-cylinder meshes and ZernikeB3
- * full-sphere meshes:
+ * `m_max == l_max`), ZernikeB2 disk and full-cylinder meshes, ZernikeB3
+ * full-sphere meshes, and meshes with a ZernikeB1 first dimension:
  * - For tensor-product meshes it delegates to the per-dimension projection
  *   matrices above.
  * - For spherical-shell meshes it projects the radial dimension with the 1D
@@ -220,6 +225,16 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  *   agrees with project_zernike_b2_disks() for functions represented on the
  *   disk, and keeps the radial values at each angular mode.
  * - For ZernikeB3 full-sphere (ball) meshes it uses project_zernike_b3_balls().
+ * - For meshes whose first dimension is ZernikeB1 (bases::cartoon_sphere_inner
+ *   and bases::cartoon_cylinder_inner) it transforms that dimension to the
+ *   Zernike modes \f$R_n^m\f$, with \f$m = 0\f$ for even and \f$m = 1\f$
+ *   for odd data (in \f$x\f$), keeps the modes both meshes represent, and
+ *   transforms back. The other dimensions use the per-dimension projection
+ *   matrices. The data's `parity` must be `Even` or `Odd`, so all components
+ *   of `source` must have the same parity. The `Variables` overload determines
+ *   the parity of each component from its tensor indices (see
+ *   compute_parity_list()). The ZernikeB1 dimension cannot be h-refined, so its
+ *   segment sizes must be `Full`.
  *
  * `source_sizes` and `target_sizes` carry h-refinement information (which
  * portion of an element the source/target cover); pass `Full` in every
@@ -233,7 +248,8 @@ void project(gsl::not_null<VectorType*> result, const VectorType& source,
              const Mesh<Dim>& source_mesh, const Mesh<Dim>& target_mesh,
              const std::array<SegmentSize, Dim>& source_sizes,
              const std::array<SegmentSize, Dim>& target_sizes,
-             bool operand_is_massive = false);
+             bool operand_is_massive = false,
+             Parity parity = Parity::Uninitialized);
 
 template <size_t Dim, typename TagList>
 void project(const gsl::not_null<Variables<TagList>*> result,
@@ -250,6 +266,34 @@ void project(const gsl::not_null<Variables<TagList>*> result,
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
   const VectorType source_view(const_cast<ValueType*>(source.data()),
                                source.size());
+  if constexpr (Dim == 3) {
+    if (source_mesh.basis(0) == Basis::ZernikeB1 or
+        target_mesh.basis(0) == Basis::ZernikeB1) {
+      // Project each run of consecutive components with the same parity
+      constexpr auto parity_run_lengths =
+          std::get<0>(compute_parity_list<TagList>());
+      const size_t source_num_points = source_mesh.number_of_grid_points();
+      const size_t target_num_points = target_mesh.number_of_grid_points();
+      size_t component = 0;
+      for (size_t run = 0; run < parity_run_lengths.size(); ++run) {
+        const size_t run_length = gsl::at(parity_run_lengths, run);
+        if (run_length == 0) {
+          continue;
+        }
+        VectorType result_run(&result_view[component * target_num_points],
+                              run_length * target_num_points);
+        const VectorType source_run(
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+            const_cast<ValueType*>(&source_view[component * source_num_points]),
+            run_length * source_num_points);
+        project(make_not_null(&result_run), source_run, source_mesh,
+                target_mesh, source_sizes, target_sizes, operand_is_massive,
+                run % 2 == 0 ? Parity::Even : Parity::Odd);
+        component += run_length;
+      }
+      return;
+    }
+  }
   project(make_not_null(&result_view), source_view, source_mesh, target_mesh,
           source_sizes, target_sizes, operand_is_massive);
 }
@@ -259,10 +303,19 @@ T project(const T& source, const Mesh<Dim>& source_mesh,
           const Mesh<Dim>& target_mesh,
           const std::array<SegmentSize, Dim>& source_sizes,
           const std::array<SegmentSize, Dim>& target_sizes,
-          const bool operand_is_massive = false) {
+          const bool operand_is_massive = false,
+          [[maybe_unused]] const Parity parity = Parity::Uninitialized) {
   T result{};
-  project(make_not_null(&result), source, source_mesh, target_mesh,
-          source_sizes, target_sizes, operand_is_massive);
+  if constexpr (tt::is_a_v<Variables, T>) {
+    ASSERT(parity == Parity::Uninitialized,
+           "Don't pass a parity when projecting a Variables: the parity of "
+           "each component is determined from its tensor indices.");
+    project(make_not_null(&result), source, source_mesh, target_mesh,
+            source_sizes, target_sizes, operand_is_massive);
+  } else {
+    project(make_not_null(&result), source, source_mesh, target_mesh,
+            source_sizes, target_sizes, operand_is_massive, parity);
+  }
   return result;
 }
 /// @}

@@ -664,6 +664,36 @@ void project_spherical_harmonics(const gsl::not_null<double*> result_data,
   }
 }
 
+namespace {
+// The matrix that projects the radial dependence of the Zernike modes R_n^m
+// (with fixed m) from `from_n_r` to `to_n_r` radial (GaussRadauUpper) points:
+// it transforms to the modes R_n^m with n <= 2 N_r - 2, keeps the modes both
+// meshes represent, and transforms back. For ZernikeB1, m = 0 for even and
+// m = 1 for odd functions.
+template <Basis BasisType>
+Matrix zernike_radial_projection_matrix(const size_t m, const size_t from_n_r,
+                                        const size_t to_n_r) {
+  Matrix result(to_n_r, from_n_r, 0.0);
+  const size_t from_n_max = 2 * from_n_r - 2;
+  const size_t to_n_max = 2 * to_n_r - 2;
+  if (m > from_n_max or m > to_n_max) {
+    return result;
+  }
+  const Matrix& nodal_to_modal =
+      nodal_to_modal_matrix<BasisType, Quadrature::GaussRadauUpper>(from_n_r, m,
+                                                                    from_n_max);
+  const Matrix& modal_to_nodal =
+      modal_to_nodal_matrix<BasisType, Quadrature::GaussRadauUpper>(to_n_r, m,
+                                                                    to_n_max);
+  const size_t num_modes =
+      std::min(nodal_to_modal.rows(), modal_to_nodal.columns());
+  dgemm_('N', 'N', to_n_r, from_n_r, num_modes, 1.0, modal_to_nodal.data(),
+         modal_to_nodal.spacing(), nodal_to_modal.data(),
+         nodal_to_modal.spacing(), 0.0, result.data(), result.spacing());
+  return result;
+}
+}  // namespace
+
 void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
                               const double* const source_data,
                               const size_t num_disks, const size_t source_n_r,
@@ -681,30 +711,6 @@ void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
          "highest radial mode, 2 N_r - 2. Got (N_r, N_phi) = ("
              << source_n_r << ", " << source_n_phi << ") (source) and ("
              << target_n_r << ", " << target_n_phi << ") (target).");
-  // The matrix that projects the radial dependence of the angular mode m from
-  // `from_n_r` to `to_n_r` radial points: it transforms to the Zernike modes
-  // R_n^m, keeps the modes both disks represent, and transforms back
-  const auto radial_matrix = [](const size_t m, const size_t from_n_r,
-                                const size_t to_n_r) {
-    Matrix result(to_n_r, from_n_r, 0.0);
-    const size_t from_n_max = 2 * from_n_r - 2;
-    const size_t to_n_max = 2 * to_n_r - 2;
-    if (m > from_n_max or m > to_n_max) {
-      return result;
-    }
-    const Matrix& nodal_to_modal =
-        nodal_to_modal_matrix<Basis::ZernikeB2, Quadrature::GaussRadauUpper>(
-            from_n_r, m, from_n_max);
-    const Matrix& modal_to_nodal =
-        modal_to_nodal_matrix<Basis::ZernikeB2, Quadrature::GaussRadauUpper>(
-            to_n_r, m, to_n_max);
-    const size_t num_modes =
-        std::min(nodal_to_modal.rows(), modal_to_nodal.columns());
-    dgemm_('N', 'N', to_n_r, from_n_r, num_modes, 1.0, modal_to_nodal.data(),
-           modal_to_nodal.spacing(), nodal_to_modal.data(),
-           nodal_to_modal.spacing(), 0.0, result.data(), result.spacing());
-    return result;
-  };
   // Each disk u (N_r x N_phi, column-major) is projected as
   // u_target = sum_j R_{m(j)} (u_source A)_j B_j, where j runs over the
   // angular (Fourier) modes 1, cos(phi), sin(phi), cos(2 phi), ... that both
@@ -736,8 +742,11 @@ void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
   for (size_t m = 0; m <= num_angular_modes / 2; ++m) {
     radial_matrices.push_back(
         operand_is_massive
-            ? Matrix(blaze::trans(radial_matrix(m, target_n_r, source_n_r)))
-            : radial_matrix(m, source_n_r, target_n_r));
+            ? Matrix(blaze::trans(
+                  zernike_radial_projection_matrix<Basis::ZernikeB2>(
+                      m, target_n_r, source_n_r)))
+            : zernike_radial_projection_matrix<Basis::ZernikeB2>(m, source_n_r,
+                                                                 target_n_r));
   }
   DataVector source_modes(source_n_r * num_angular_modes);
   DataVector target_modes(target_n_r * num_angular_modes);
@@ -779,27 +788,13 @@ void project_zernike_b3_balls(const gsl::not_null<double*> result_data,
       source_n_r * ylm_source.physical_size();
   const size_t target_points_per_component =
       target_n_r * ylm_target.physical_size();
-  // The radial matrix for the angular degree l: it transforms to the Zernike
-  // modes R_n^l, keeps the modes both balls represent, and transforms back
+  // The radial matrix for the angular degree l
   std::vector<Matrix> radial_matrices{};
   radial_matrices.reserve(target_l_max + 1);
   for (size_t l = 0; l <= target_l_max; ++l) {
-    Matrix radial_matrix(target_n_r, source_n_r, 0.0);
-    if (l <= source_l_max) {
-      const Matrix& nodal_to_modal =
-          nodal_to_modal_matrix<Basis::ZernikeB3, Quadrature::GaussRadauUpper>(
-              source_n_r, l, source_l_max);
-      const Matrix& modal_to_nodal =
-          modal_to_nodal_matrix<Basis::ZernikeB3, Quadrature::GaussRadauUpper>(
-              target_n_r, l, target_l_max);
-      const size_t num_modes =
-          std::min(nodal_to_modal.rows(), modal_to_nodal.columns());
-      dgemm_('N', 'N', target_n_r, source_n_r, num_modes, 1.0,
-             modal_to_nodal.data(), modal_to_nodal.spacing(),
-             nodal_to_modal.data(), nodal_to_modal.spacing(), 0.0,
-             radial_matrix.data(), radial_matrix.spacing());
-    }
-    radial_matrices.push_back(std::move(radial_matrix));
+    radial_matrices.push_back(
+        zernike_radial_projection_matrix<Basis::ZernikeB3>(l, source_n_r,
+                                                           target_n_r));
   }
   // For massive operands, conjugate by the quadrature weights
   const auto weights = [](const size_t n_r, const ylm::Spherepack& ylm) {
@@ -889,7 +884,7 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
              const Mesh<Dim>& source_mesh, const Mesh<Dim>& target_mesh,
              const std::array<SegmentSize, Dim>& source_sizes,
              const std::array<SegmentSize, Dim>& target_sizes,
-             const bool operand_is_massive) {
+             const bool operand_is_massive, const Parity parity) {
   ASSERT(result->data() != source.data(),
          "The result must not alias the source, because the result is resized "
          "to the target number of grid points.");
@@ -1052,6 +1047,61 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
       }
     }
   }
+  // Handle a ZernikeB1 radial dimension (bases::cartoon_sphere_inner and
+  // bases::cartoon_cylinder_inner), whose projection depends on the parity of
+  // the data
+  if constexpr (Dim == 3) {
+    if (source_mesh.basis(0) == Basis::ZernikeB1 or
+        target_mesh.basis(0) == Basis::ZernikeB1) {
+      ASSERT(source_mesh.basis(0) == Basis::ZernikeB1 and
+                 target_mesh.basis(0) == Basis::ZernikeB1 and
+                 source_mesh.quadrature(0) == Quadrature::GaussRadauUpper and
+                 target_mesh.quadrature(0) == Quadrature::GaussRadauUpper,
+             "Projection between a ZernikeB1 and another first dimension is "
+             "not supported. Got source "
+                 << source_mesh << " and target " << target_mesh);
+      ASSERT(source_sizes[0] == SegmentSize::Full and
+                 target_sizes[0] == SegmentSize::Full,
+             "h-refinement of a ZernikeB1 dimension is not supported, so its "
+             "segment sizes must be Full.");
+      // An ERROR rather than an ASSERT, because projecting with the wrong
+      // parity silently gives wrong values
+      if (parity != Parity::Even and parity != Parity::Odd) {
+        ERROR(
+            "The parity of the data must be Even or Odd to project a "
+            "ZernikeB1 dimension, got "
+            << parity << ". Source mesh " << source_mesh << ", target mesh "
+            << target_mesh);
+      }
+      const size_t m = parity == Parity::Even ? 0 : 1;
+      const size_t source_n_r = source_mesh.extents(0);
+      const size_t target_n_r = target_mesh.extents(0);
+      // For massive operands, transpose the projection from the target to the
+      // source (an empty matrix is the identity)
+      const Matrix radial_matrix = [&]() -> Matrix {
+        if (source_n_r == target_n_r) {
+          return Matrix{};
+        }
+        if (operand_is_massive) {
+          return blaze::trans(
+              zernike_radial_projection_matrix<Basis::ZernikeB1>(m, target_n_r,
+                                                                 source_n_r));
+        }
+        return zernike_radial_projection_matrix<Basis::ZernikeB1>(m, source_n_r,
+                                                                  target_n_r);
+      }();
+      const auto other_matrices = projection_matrices(
+          source_mesh.slice_away(0), target_mesh.slice_away(0),
+          {{source_sizes[1], source_sizes[2]}},
+          {{target_sizes[1], target_sizes[2]}}, operand_is_massive);
+      apply_matrices(
+          result,
+          std::array<std::reference_wrapper<const Matrix>, 3>{
+              {std::cref(radial_matrix), other_matrices[0], other_matrices[1]}},
+          source, source_mesh.extents());
+      return;
+    }
+  }
   // Fall back to tensor-product projection
   apply_matrices(result,
                  projection_matrices(source_mesh, target_mesh, source_sizes,
@@ -1117,7 +1167,7 @@ GENERATE_INSTANTIATIONS(INSTANTIATE, (0, 1, 2, 3))
       const Mesh<DIM(data)>& source_mesh, const Mesh<DIM(data)>& target_mesh, \
       const std::array<SegmentSize, DIM(data)>& source_sizes,                 \
       const std::array<SegmentSize, DIM(data)>& target_sizes,                 \
-      bool operand_is_massive);
+      bool operand_is_massive, Parity parity);
 GENERATE_INSTANTIATIONS(INSTANTIATE, (0, 1, 2, 3),
                         (DataVector, ComplexDataVector))
 #undef INSTANTIATE

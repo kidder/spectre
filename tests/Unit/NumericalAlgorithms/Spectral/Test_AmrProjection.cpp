@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <tuple>
@@ -36,6 +37,7 @@
 #include "NumericalAlgorithms/Spectral/Limits.hpp"
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Parity.hpp"
 #include "NumericalAlgorithms/Spectral/Projection.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
@@ -61,7 +63,9 @@
 //   each dimension. This includes meshes with the same basis in every
 //   dimension, the bases::annulus and bases::cylindrical_shell meshes, which
 //   have a Fourier angular dimension, and the bases::cartoon_sphere and
-//   bases::cartoon_cylinder meshes, which have Cartoon dimensions.
+//   bases::cartoon_cylinder meshes, which have Cartoon dimensions. With a
+//   parity, the first dimension may be ZernikeB1, as in the
+//   bases::cartoon_sphere_inner and bases::cartoon_cylinder_inner meshes.
 // - SphericalSurface: 2D meshes with the SphericalHarmonic basis.
 // - SphericalShell: 3D spherical-shell meshes, a Legendre or Chebyshev radial
 //   dimension and SphericalHarmonic angular dimensions.
@@ -104,13 +108,36 @@ struct VectorVar : db::SimpleTag {
   using type = tnsr::I<DataVector, Dim>;
 };
 
-// Works for both a DataVector and a Variables, as AMR projects both
-template <size_t Dim, typename T>
-T p_project(const T& source_data, const Mesh<Dim>& source,
-            const Mesh<Dim>& target) {
-  return Spectral::project(source_data, source, target,
-                           make_array<Dim>(SegmentSize::Full),
-                           make_array<Dim>(SegmentSize::Full));
+// The parity (in x) of the functions of `family`, which the projection needs
+// for meshes with a ZernikeB1 dimension: Parity::Uninitialized for families
+// without a parity
+template <typename Family>
+Parity parity_of(const Family& family) {
+  if constexpr (requires { family.parity(); }) {
+    return family.parity();
+  } else {
+    return Parity::Uninitialized;
+  }
+}
+
+// p-projection of data of `family`. Works for both a DataVector and a
+// Variables, as AMR projects both. The Variables projection determines the
+// parity of each component itself.
+template <typename Family, typename T>
+T p_project(const Family& family, const T& source_data,
+            const Mesh<Family::dim>& source, const Mesh<Family::dim>& target,
+            const bool operand_is_massive = false) {
+  constexpr size_t Dim = Family::dim;
+  if constexpr (std::is_same_v<T, DataVector>) {
+    return Spectral::project(source_data, source, target,
+                             make_array<Dim>(SegmentSize::Full),
+                             make_array<Dim>(SegmentSize::Full),
+                             operand_is_massive, parity_of(family));
+  } else {
+    return Spectral::project(
+        source_data, source, target, make_array<Dim>(SegmentSize::Full),
+        make_array<Dim>(SegmentSize::Full), operand_is_massive);
+  }
 }
 
 template <size_t Dim>
@@ -339,6 +366,10 @@ DataVector with_basis(const Basis basis, const F& function) {
 // GaussLobatto quadrature, or Fourier with Equiangular quadrature. Dimensions
 // with the Cartoon basis (with SphericalSymmetry or AxialSymmetry quadrature)
 // have a single point, and the functions on the mesh are constant in them.
+// The first dimension may also be ZernikeB1 with GaussRadauUpper quadrature,
+// for functions of the given parity (in x): with N points it represents the
+// even functions R_n^0 with n = 0, 2, ..., 2 N - 2, or the odd functions R_n^1
+// with n = 1, 3, ..., 2 N - 3.
 template <size_t Dim>
 class TensorProduct {
  public:
@@ -347,10 +378,26 @@ class TensorProduct {
   using Mode = Index<Dim>;
 
   TensorProduct(const std::array<Basis, Dim>& bases,
-                const std::array<Quadrature, Dim>& quadratures)
-      : bases_(bases), quadratures_(quadratures) {}
+                const std::array<Quadrature, Dim>& quadratures,
+                const Parity parity = Parity::Uninitialized)
+      : bases_(bases), quadratures_(quadratures), parity_(parity) {
+    ASSERT((bases_[0] == Basis::ZernikeB1) ==
+               (parity_ == Parity::Even or parity_ == Parity::Odd),
+           "A parity is needed exactly for a ZernikeB1 first dimension.");
+  }
 
   const std::array<Basis, Dim>& bases() const { return bases_; }
+
+  Parity parity() const { return parity_; }
+
+  // The m of the Zernike radial functions R_n^m of a ZernikeB1 dimension
+  size_t zernike_m() const { return parity_ == Parity::Odd ? 1 : 0; }
+
+  // The number of modes in dimension `d` with `extent` points
+  size_t num_modes(const size_t d, const size_t extent) const {
+    return gsl::at(bases_, d) == Basis::ZernikeB1 ? extent - zernike_m()
+                                                  : extent;
+  }
 
   Mesh<Dim> mesh(const std::array<size_t, Dim>& extents) const {
     return Mesh<Dim>{extents, bases_, quadratures_};
@@ -499,10 +546,15 @@ class TensorProduct {
     return result;
   }
 
-  // Every set of values at the grid points is representable on the mesh
+  // Every set of values at the grid points is representable on the mesh,
+  // except for odd functions in a ZernikeB1 dimension
   template <typename Generator>
   DataVector random_data(const Mesh<Dim>& mesh,
                          const gsl::not_null<Generator*> generator) const {
+    if (bases_[0] == Basis::ZernikeB1) {
+      return random_modal_data(modes(mesh), basis_functions(mesh),
+                               mesh.number_of_grid_points(), 1, generator);
+    }
     std::uniform_real_distribution<double> dist(-1.0, 1.0);
     return make_with_random_values<DataVector>(generator, make_not_null(&dist),
                                                mesh.number_of_grid_points());
@@ -515,23 +567,42 @@ class TensorProduct {
                          const Mesh<Dim>& target) const {
     std::array<Matrix, Dim> interpolation_matrices{};
     for (size_t d = 0; d < Dim; ++d) {
-      gsl::at(interpolation_matrices, d) =
-          gsl::at(bases_, d) == Basis::Cartoon
-              ? Matrix(1, 1, 1.0)
-              : interpolation_matrix(
-                    source.slice_through(d),
-                    collocation_points(target.slice_through(d)));
+      if (gsl::at(bases_, d) == Basis::Cartoon) {
+        gsl::at(interpolation_matrices, d) = Matrix(1, 1, 1.0);
+      } else if (gsl::at(bases_, d) == Basis::ZernikeB1) {
+        // Compute the coefficients of the modes with the quadrature of the
+        // source, which integrates products of two of them exactly, and
+        // evaluate the modes at the target points
+        std::vector<size_t> modes_d(num_modes(d, source.extents(d)));
+        std::iota(modes_d.begin(), modes_d.end(), 0_st);
+        gsl::at(interpolation_matrices, d) = modal_interpolation_matrix(
+            modes_d, zernike_b1_basis_functions(source.extents(d)),
+            zernike_b1_weights(source.extents(d)),
+            zernike_b1_basis_functions(target.extents(d)), target.extents(d));
+      } else {
+        gsl::at(interpolation_matrices, d) =
+            interpolation_matrix(source.slice_through(d),
+                                 collocation_points(target.slice_through(d)));
+      }
     }
     return apply_matrices(interpolation_matrices, data, source.extents());
   }
 
-  static std::vector<Mode> modes(const Mesh<Dim>& mesh) {
-    return multi_indices(mesh.extents());
+  std::vector<Mode> modes(const Mesh<Dim>& mesh) const {
+    Index<Dim> num_modes_per_dim{};
+    for (size_t d = 0; d < Dim; ++d) {
+      num_modes_per_dim[d] = num_modes(d, mesh.extents(d));
+    }
+    if (num_modes_per_dim.product() == 0) {
+      // Odd functions in a ZernikeB1 dimension with a single point
+      return {};
+    }
+    return multi_indices(num_modes_per_dim);
   }
 
   bool represents(const Mesh<Dim>& mesh, const Mode& k) const {
     for (size_t d = 0; d < Dim; ++d) {
-      if (k[d] >= mesh.extents(d)) {
+      if (k[d] >= num_modes(d, mesh.extents(d))) {
         return false;
       }
     }
@@ -541,11 +612,18 @@ class TensorProduct {
   // A function that evaluates the basis function of a mode at the collocation
   // points of `mesh`
   auto basis_functions(const Mesh<Dim>& mesh) const {
-    return [x = logical_coordinates(mesh), bases = bases_](const Mode& k) {
+    return [x = logical_coordinates(mesh), bases = bases_,
+            m = zernike_m()](const Mode& k) {
       DataVector result(x.begin()->size(), 1.0);
       for (size_t d = 0; d < Dim; ++d) {
         if (gsl::at(bases, d) == Basis::Cartoon) {
           // The only basis function in a Cartoon dimension is 1
+          continue;
+        }
+        if (gsl::at(bases, d) == Basis::ZernikeB1) {
+          // Mode k is R_{2 k + m}^m
+          result *= compute_basis_function_value<Basis::ZernikeB1>(2 * k[d] + m,
+                                                                   m, x.get(d));
           continue;
         }
         result *= with_basis(gsl::at(bases, d), [&](auto basis_v) {
@@ -570,6 +648,11 @@ class TensorProduct {
   //   product, with harmonics up to N - 1, is integrated exactly by the
   //   N-point Equiangular quadrature (exact up to harmonic N - 1).
   // - Cartoon: both functions are constant.
+  // - ZernikeB1: the product of two even functions is a polynomial of degree
+  //   2 N - 2 in r^2, and of two odd functions r^2 times a polynomial of degree
+  //   2 N - 4 in r^2. The N-point GaussRadauUpper quadrature, a Gauss-Radau
+  //   quadrature in r^2, integrates polynomials of degree 2 N - 2 in r^2
+  //   exactly.
   Mesh<Dim> integration_mesh(const Mesh<Dim>& source,
                              const Mesh<Dim>& target) const {
     std::array<size_t, Dim> extents{};
@@ -577,7 +660,8 @@ class TensorProduct {
     for (size_t d = 0; d < Dim; ++d) {
       gsl::at(extents, d) = std::max(source.extents(d), target.extents(d));
       gsl::at(quadratures, d) =
-          gsl::at(bases_, d) == Basis::Cartoon
+          gsl::at(bases_, d) == Basis::Cartoon or
+                  gsl::at(bases_, d) == Basis::ZernikeB1
               ? gsl::at(quadratures_, d)
               : integration_quadrature(gsl::at(bases_, d));
     }
@@ -598,12 +682,15 @@ class TensorProduct {
         continue;
       }
       const DataVector weights_d =
-          with_basis(gsl::at(bases_, d), [&](auto basis_v) {
-            constexpr Basis basis = decltype(basis_v)::value;
-            return compute_collocation_points_and_weights<
-                       basis, integration_quadrature(basis)>(mesh.extents(d))
-                .second;
-          });
+          gsl::at(bases_, d) == Basis::ZernikeB1
+              ? zernike_b1_weights(mesh.extents(d))
+              : with_basis(gsl::at(bases_, d), [&](auto basis_v) {
+                  constexpr Basis basis = decltype(basis_v)::value;
+                  return compute_collocation_points_and_weights<
+                             basis, integration_quadrature(basis)>(
+                             mesh.extents(d))
+                      .second;
+                });
       for (IndexIterator<Dim> i(mesh.extents()); i; ++i) {
         weights[i.collapsed_index()] *= weights_d[(*i)[d]];
       }
@@ -618,6 +705,16 @@ class TensorProduct {
     for (size_t d = 0; d < Dim; ++d) {
       if (gsl::at(bases_, d) == Basis::Cartoon) {
         // Functions are constant in a Cartoon dimension
+        continue;
+      }
+      if (gsl::at(bases_, d) == Basis::ZernikeB1) {
+        // Even functions are polynomials of degree N_s - 1 in r^2 (the
+        // integral of odd functions isn't tested, see
+        // test_integral_is_conserved), and the quadrature is exact up to
+        // degree 2 N_t - 2 (see integration_mesh)
+        if (source.extents(d) - 1 > 2 * target.extents(d) - 2) {
+          return false;
+        }
         continue;
       }
       if (gsl::at(bases_, d) == Basis::Fourier) {
@@ -638,8 +735,27 @@ class TensorProduct {
   }
 
  private:
+  // A function that evaluates the radial function of mode k, R_{2 k + m}^m, at
+  // the collocation points of a ZernikeB1 dimension with `extent` points
+  auto zernike_b1_basis_functions(const size_t extent) const {
+    return [xi = collocation_points(
+                Mesh<1>{extent, Basis::ZernikeB1, Quadrature::GaussRadauUpper}),
+            m = zernike_m()](const size_t k) {
+      return compute_basis_function_value<Basis::ZernikeB1>(2 * k + m, m, xi);
+    };
+  }
+
+  // The quadrature weights of a ZernikeB1 dimension with `extent` points
+  static DataVector zernike_b1_weights(const size_t extent) {
+    return compute_collocation_points_and_weights<Basis::ZernikeB1,
+                                                  Quadrature::GaussRadauUpper>(
+               extent)
+        .second;
+  }
+
   std::array<Basis, Dim> bases_;
   std::array<Quadrature, Dim> quadratures_;
+  Parity parity_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1712,7 +1828,8 @@ void test_monomials_exact(const TensorProduct<Dim>& family,
     const auto x_source = logical_coordinates(source);
     const auto x_target = logical_coordinates(target);
     const auto powers = multi_indices(Index<Dim>{num_common_modes});
-    check_stacked(p_project(stack(source.number_of_grid_points(), powers,
+    check_stacked(p_project(family,
+                            stack(source.number_of_grid_points(), powers,
                                   [&](const Index<Dim>& power) {
                                     return monomial(x_source, power);
                                   }),
@@ -1736,21 +1853,24 @@ void test_roundtrip(const Family& family,
     CAPTURE(source);
     CAPTURE(target);
     const DataVector source_data = family.random_data(source, generator);
-    const DataVector roundtrip_data =
-        p_project(p_project(source_data, source, target), target, source);
+    const DataVector roundtrip_data = p_project(
+        family, p_project(family, source_data, source, target), target, source);
     check_data(roundtrip_data, source_data, 1.e-12);
   }
   {
     INFO("Roundtrip through a coarser mesh loses information");
     for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
-      if (is_at_least_as_fine(target, source)) {
+      // (The only function on a mesh without modes, for odd functions in a
+      // ZernikeB1 dimension with a single point, is zero.)
+      if (is_at_least_as_fine(target, source) or family.modes(source).empty()) {
         continue;
       }
       CAPTURE(source);
       CAPTURE(target);
       const DataVector source_data = family.random_data(source, generator);
       const DataVector roundtrip_data =
-          p_project(p_project(source_data, source, target), target, source);
+          p_project(family, p_project(family, source_data, source, target),
+                    target, source);
       CHECK(max(abs(roundtrip_data - source_data)) > 1.e-8);
     }
   }
@@ -1768,8 +1888,13 @@ void test_basis_functions(const Family& family,
     CAPTURE(target);
     // All basis functions of the source mesh at once
     const auto modes = family.modes(source);
+    if (modes.empty()) {
+      // Odd functions in a ZernikeB1 dimension with a single point
+      continue;
+    }
     const DataVector projected_data =
-        p_project(stack(source.number_of_grid_points(), modes,
+        p_project(family,
+                  stack(source.number_of_grid_points(), modes,
                         family.basis_functions(source)),
                   source, target);
     const auto target_basis_functions = family.basis_functions(target);
@@ -1795,7 +1920,7 @@ void test_prolongation_is_interpolation(
     CAPTURE(source);
     CAPTURE(target);
     const DataVector source_data = family.random_data(source, generator);
-    check_data(p_project(source_data, source, target),
+    check_data(p_project(family, source_data, source, target),
                family.interpolate(source_data, source, target), 1.e-12);
   }
 }
@@ -1813,6 +1938,13 @@ void test_integral_is_conserved(const Family& family,
                                 const gsl::not_null<Generator*> generator) {
   INFO("Weighted integral is conserved");
   constexpr size_t Dim = Family::dim;
+  if (parity_of(family) == Parity::Odd) {
+    // The projection keeps the integral because constants are represented on
+    // every mesh, and the integral is the inner product with 1. Odd functions
+    // (see parity_of) don't include constants, and their integral over the
+    // symmetric domain vanishes anyway.
+    return;
+  }
   const Approx custom_approx = Approx::custom().epsilon(1.e-13).scale(1.0);
   for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
     CAPTURE(source);
@@ -1826,7 +1958,7 @@ void test_integral_is_conserved(const Family& family,
     };
     const DataVector source_data = family.random_data(source, generator);
     const double source_integral = integral(source_data, source);
-    CHECK(integral(p_project(source_data, source, target), target) ==
+    CHECK(integral(p_project(family, source_data, source, target), target) ==
           custom_approx(source_integral));
     if (not family.quadrature_is_exact(source, target)) {
       INFO("Interpolation to a coarser mesh does not conserve the integral");
@@ -1856,7 +1988,7 @@ void test_chebyshev_unweighted_integral(
         drops_even_mode = drops_even_mode or k % 2 == 0;
       }
     }
-    if (not drops_even_mode) {
+    if (not drops_even_mode or family.modes(source).empty()) {
       continue;
     }
     CAPTURE(source);
@@ -1864,8 +1996,8 @@ void test_chebyshev_unweighted_integral(
     const DataVector source_data = family.random_data(source, generator);
     // The quadrature of each mesh computes the unweighted integral of the
     // polynomial represented by its data exactly
-    CHECK(std::abs(definite_integral(p_project(source_data, source, target),
-                                     target) -
+    CHECK(std::abs(definite_integral(
+                       p_project(family, source_data, source, target), target) -
                    definite_integral(source_data, source)) > 1.e-8);
   }
 }
@@ -1885,7 +2017,7 @@ void test_variables(const Family& family,
     Variables<vars_tags> source_vars(source.number_of_grid_points());
     fill_with_random_values(make_not_null(&source_vars), generator,
                             make_not_null(&dist));
-    const auto projected_vars = p_project(source_vars, source, target);
+    const auto projected_vars = p_project(family, source_vars, source, target);
     REQUIRE(projected_vars.number_of_grid_points() ==
             target.number_of_grid_points());
     tmpl::for_each<vars_tags>([&](auto tag_v) {
@@ -1895,8 +2027,22 @@ void test_variables(const Family& family,
       const auto& projected_tensor = get<tag>(projected_vars);
       for (size_t i = 0; i < source_tensor.size(); ++i) {
         CAPTURE(i);
+        // With a parity, components with an x index (the first component of
+        // the vector) are odd, the others even
+        const Parity component_parity = [&]() {
+          if (parity_of(family) == Parity::Uninitialized) {
+            return Parity::Uninitialized;
+          }
+          return std::is_same_v<tag, VectorVar<Dim>> and i == 0 ? Parity::Odd
+                                                                : Parity::Even;
+        }();
+        CAPTURE(component_parity);
         check_data(projected_tensor[i],
-                   p_project(source_tensor[i], source, target), 1.e-14);
+                   Spectral::project(source_tensor[i], source, target,
+                                     make_array<Dim>(SegmentSize::Full),
+                                     make_array<Dim>(SegmentSize::Full), false,
+                                     component_parity),
+                   1.e-14);
       }
     });
   }
@@ -1912,8 +2058,9 @@ void test_idempotence(const Family& family,
   for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
     CAPTURE(source);
     CAPTURE(target);
-    const auto apply_q = [&source, &target](const DataVector& data) {
-      return p_project(p_project(data, source, target), target, source);
+    const auto apply_q = [&family, &source, &target](const DataVector& data) {
+      return p_project(family, p_project(family, data, source, target), target,
+                       source);
     };
     const DataVector q_data = apply_q(family.random_data(source, generator));
     check_data(apply_q(q_data), q_data, 1.e-12);
@@ -1938,8 +2085,8 @@ void test_galerkin_orthogonality(const Family& family,
     const DataVector source_data = family.random_data(source, generator);
     const DataVector error =
         family.interpolate(source_data, source, integration_mesh) -
-        family.interpolate(p_project(source_data, source, target), target,
-                           integration_mesh);
+        family.interpolate(p_project(family, source_data, source, target),
+                           target, integration_mesh);
     const auto basis_functions = family.basis_functions(integration_mesh);
     // Only the worst mode is reported
     double worst_inner_product = 0.0;
@@ -1978,8 +2125,9 @@ void test_l2_norm(const Family& family,
     const DataVector source_data = family.random_data(source, generator);
     const DataVector f =
         family.interpolate(source_data, source, integration_mesh);
-    const DataVector projected_f = family.interpolate(
-        p_project(source_data, source, target), target, integration_mesh);
+    const DataVector projected_f =
+        family.interpolate(p_project(family, source_data, source, target),
+                           target, integration_mesh);
     const double f_norm_squared = norm_squared(f);
     const double projected_f_norm_squared = norm_squared(projected_f);
     CHECK(f_norm_squared == custom_approx(projected_f_norm_squared +
@@ -2002,7 +2150,6 @@ template <typename Family, typename Generator>
 void test_massive_restriction(const Family& family,
                               const gsl::not_null<Generator*> generator) {
   INFO("Massive restriction");
-  constexpr size_t Dim = Family::dim;
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
   // Swap the meshes of the pairs where the target is at least as fine, so the
   // target (coarse) has at most as many points as the source (fine).
@@ -2012,18 +2159,22 @@ void test_massive_restriction(const Family& family,
     const auto residual = make_with_random_values<DataVector>(
         generator, make_not_null(&dist), fine.number_of_grid_points());
     const DataVector coarse_data = family.random_data(coarse, generator);
-    const DataVector restricted_residual = Spectral::project(
-        residual, fine, coarse, make_array<Dim>(SegmentSize::Full),
-        make_array<Dim>(SegmentSize::Full), true);
-    const DataVector prolonged_data = p_project(coarse_data, coarse, fine);
+    const DataVector restricted_residual =
+        p_project(family, residual, fine, coarse, true);
+    const DataVector prolonged_data =
+        p_project(family, coarse_data, coarse, fine);
     // Scale of the inner products, by the Cauchy-Schwarz inequality
     const double scale =
         std::sqrt(sum(square(residual)) * sum(square(prolonged_data)));
     const Approx custom_approx = Approx::custom().epsilon(1.e-13).scale(scale);
     CHECK(sum(restricted_residual * coarse_data) ==
           custom_approx(sum(residual * prolonged_data)));
-    CHECK(sum(restricted_residual) == Approx::custom().epsilon(1.e-13).scale(
-                                          sum(abs(residual)))(sum(residual)));
+    // Constants are not odd, so the check of the sum doesn't apply to odd
+    // functions (see parity_of)
+    if (parity_of(family) != Parity::Odd) {
+      CHECK(sum(restricted_residual) == Approx::custom().epsilon(1.e-13).scale(
+                                            sum(abs(residual)))(sum(residual)));
+    }
   }
 }
 
@@ -2046,10 +2197,12 @@ template <size_t Dim, typename Generator>
 void test_tensor_product(const TensorProduct<Dim>& family,
                          const gsl::not_null<Generator*> generator) {
   CAPTURE(family.bases());
-  if (alg::none_of(family.bases(),
-                   [](const Basis basis) { return basis == Basis::Fourier; })) {
-    // Monomials are not periodic. The basis function test checks that
-    // functions representable on both meshes are projected exactly.
+  if (alg::none_of(family.bases(), [](const Basis basis) {
+        return basis == Basis::Fourier or basis == Basis::ZernikeB1;
+      })) {
+    // Monomials are not periodic, and don't have a parity in x. The basis
+    // function test checks that functions representable on both meshes are
+    // projected exactly.
     test_monomials_exact(family, generator);
   }
   if (alg::any_of(family.bases(), [](const Basis basis) {
@@ -2112,6 +2265,65 @@ void test_cartoon(const gsl::not_null<Generator*> generator) {
         TensorProduct<3>{bases::cartoon_cylinder<I1Basis>,
                          {{quadrature, quadrature, Quadrature::AxialSymmetry}}},
         generator);
+  }
+}
+
+// Meshes with a ZernikeB1 first dimension and Cartoon dimensions, see
+// bases::cartoon_sphere_inner and bases::cartoon_cylinder_inner, for even and
+// odd functions
+template <typename Generator>
+void test_cartoon_inner(const gsl::not_null<Generator*> generator) {
+  CAPTURE(Basis::ZernikeB1);
+  // Sanity checks of the reference radial functions and weights, which are
+  // computed independently of the projection code
+  for (size_t num_points = 1; num_points <= max_random_extent_3d;
+       ++num_points) {
+    CAPTURE(num_points);
+    const auto [xi, weights] = compute_collocation_points_and_weights<
+        Basis::ZernikeB1, Quadrature::GaussRadauUpper>(num_points);
+    // The weights are those of the integral over r in [0, 1]
+    CHECK(sum(weights) == approx(1.0));
+    // The radial functions R_n^m with n <= 2 N - 2 and the same m are
+    // orthogonal with the quadrature, since it integrates their products
+    // exactly
+    double max_error = 0.0;
+    for (size_t m = 0; m < 2; ++m) {
+      for (size_t n = m; n <= 2 * num_points - 2; n += 2) {
+        const DataVector r_n =
+            compute_basis_function_value<Basis::ZernikeB1>(n, m, xi);
+        for (size_t n2 = m; n2 < n; n2 += 2) {
+          const DataVector r_n2 =
+              compute_basis_function_value<Basis::ZernikeB1>(n2, m, xi);
+          max_error =
+              std::max(max_error, std::abs(sum(weights * r_n * r_n2)) /
+                                      std::sqrt(sum(weights * square(r_n)) *
+                                                sum(weights * square(r_n2))));
+        }
+      }
+    }
+    CHECK(max_error < 1.e-13);
+  }
+  for (const auto parity : {Parity::Even, Parity::Odd}) {
+    CAPTURE(parity);
+    test_tensor_product(
+        TensorProduct<3>{bases::cartoon_sphere_inner,
+                         quadratures::cartoon_sphere_inner, parity},
+        generator);
+    for (const auto quadrature :
+         {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+      test_tensor_product(
+          TensorProduct<3>{bases::cartoon_cylinder_inner<Basis::Legendre>,
+                           {{Quadrature::GaussRadauUpper, quadrature,
+                             Quadrature::AxialSymmetry}},
+                           parity},
+          generator);
+      test_tensor_product(
+          TensorProduct<3>{bases::cartoon_cylinder_inner<Basis::Chebyshev>,
+                           {{Quadrature::GaussRadauUpper, quadrature,
+                             Quadrature::AxialSymmetry}},
+                           parity},
+          generator);
+    }
   }
 }
 
@@ -2261,6 +2473,7 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
       make_not_null(&generator));
   test_cartoon<Basis::Legendre>(make_not_null(&generator));
   test_cartoon<Basis::Chebyshev>(make_not_null(&generator));
+  test_cartoon_inner(make_not_null(&generator));
   test_spherical_harmonics(make_not_null(&generator));
   test_zernike_b2(make_not_null(&generator));
   test_zernike_b3(make_not_null(&generator));
