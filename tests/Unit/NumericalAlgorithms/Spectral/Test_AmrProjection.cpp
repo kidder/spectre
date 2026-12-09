@@ -57,7 +57,9 @@
 // pairs to test, data that is representable on a mesh, the basis functions,
 // exact interpolation and exact (weighted) integration:
 // - TensorProduct: a 1D basis (Legendre, Chebyshev or Fourier) in each
-//   dimension.
+//   dimension. This includes meshes with the same basis in every dimension,
+//   and the bases::annulus and bases::cylindrical_shell meshes, which have a
+//   Fourier angular dimension.
 // - SphericalSurface: 2D meshes with the SphericalHarmonic basis.
 // - SphericalShell: 3D spherical-shell meshes, a Legendre or Chebyshev radial
 //   dimension and SphericalHarmonic angular dimensions.
@@ -1294,6 +1296,23 @@ void test_hypercubes(const gsl::not_null<Generator*> generator) {
   }
 }
 
+// Meshes with a Fourier angular dimension, see bases::annulus and
+// bases::cylindrical_shell
+template <Basis I1Basis, typename Generator>
+void test_annulus_and_cylindrical_shell(
+    const gsl::not_null<Generator*> generator) {
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    test_tensor_product(
+        TensorProduct<2>{bases::annulus<I1Basis>,
+                         {{quadrature, Quadrature::Equiangular}}},
+        generator);
+    test_tensor_product(
+        TensorProduct<3>{bases::cylindrical_shell<I1Basis>,
+                         {{quadrature, Quadrature::Equiangular, quadrature}}},
+        generator);
+  }
+}
+
 template <Basis I1Basis, typename Generator>
 void test_spherical_shells(const gsl::not_null<Generator*> generator) {
   for (const auto radial_quadrature :
@@ -1346,6 +1365,10 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
                   "[NumericalAlgorithms][Spectral][Unit]") {
   MAKE_GENERATOR(generator);
   test_hypercubes(make_not_null(&generator));
+  test_annulus_and_cylindrical_shell<Basis::Legendre>(
+      make_not_null(&generator));
+  test_annulus_and_cylindrical_shell<Basis::Chebyshev>(
+      make_not_null(&generator));
   test_spherical_harmonics(make_not_null(&generator));
 }
 }  // namespace Spectral
