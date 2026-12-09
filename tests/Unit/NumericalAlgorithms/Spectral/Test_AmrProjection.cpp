@@ -45,11 +45,60 @@
 //
 // The p-projection truncates (or zero-pads) the modes of the basis, so it is
 // the L2 projection with the weight function of the basis: w(x) = 1 for
-// Legendre and w(x) = 1 / sqrt(1 - x^2) for Chebyshev. Integrals, inner
-// products and norms in these tests use this weight function in every
+// Legendre and Fourier, and w(x) = 1 / sqrt(1 - x^2) for Chebyshev. Integrals,
+// inner products and norms in these tests use this weight function in every
 // dimension.
+//
+// Fourier meshes use Equiangular quadrature and, as for AMR, an odd number of
+// points N = 2 M + 1, which represents all harmonics up to M.
 namespace Spectral {
 namespace {
+// The quadratures to test for each basis
+template <Basis BasisType>
+std::vector<Quadrature> quadratures() {
+  if constexpr (BasisType == Basis::Fourier) {
+    return {Quadrature::Equiangular};
+  } else {
+    return {Quadrature::Gauss, Quadrature::GaussLobatto};
+  }
+}
+
+// The step between tested extents: AMR changes the extents of a Fourier mesh
+// by 2, keeping them odd
+template <Basis BasisType>
+constexpr size_t extent_step = BasisType == Basis::Fourier ? 2 : 1;
+
+// The quadrature used to integrate exactly (see exact_integration_mesh)
+template <Basis BasisType>
+constexpr Quadrature integration_quadrature =
+    BasisType == Basis::Fourier ? Quadrature::Equiangular : Quadrature::Gauss;
+
+// Whether the quadrature of a mesh with `target_extent` points integrates
+// (with the weight function) every function represented on a mesh with
+// `source_extent` points exactly
+template <Basis BasisType>
+bool quadrature_is_exact(const Quadrature quadrature,
+                         const size_t source_extent,
+                         const size_t target_extent) {
+  if constexpr (BasisType == Basis::Fourier) {
+    // An N-point Equiangular quadrature integrates harmonics up to N - 1
+    // exactly, and the source has harmonics up to (N_s - 1) / 2
+    return (source_extent - 1) / 2 <= target_extent - 1;
+  } else {
+    // The source has polynomials up to degree N_s - 1, and an N-point
+    // quadrature is exact up to degree 2 N - 1 (Gauss) or 2 N - 3
+    // (GaussLobatto)
+    const size_t max_exact_degree = quadrature == Quadrature::Gauss
+                                        ? 2 * target_extent - 1
+                                        : 2 * target_extent - 3;
+    return source_extent - 1 <= max_exact_degree;
+  }
+}
+
+// In 1D, all pairs of extents up to this value are tested, plus pairs with the
+// two largest extents (Fourier meshes have up to 81 points, and testing all
+// pairs would take too long)
+constexpr size_t max_all_pairs_extent_1d = 41;
 // Largest extent drawn for randomly chosen multi-dimensional meshes
 constexpr size_t max_random_extent_2d = 12;
 constexpr size_t max_random_extent_3d = 8;
@@ -100,13 +149,17 @@ DataVector basis_function(const LogicalCoords<Dim>& x, const Index<Dim>& k) {
   return result;
 }
 
-// A Gauss mesh on which weighted integrals (see weighted_integration_weights)
-// of products of two functions, each represented on `source` or `target`, are
-// computed exactly. In each dimension both functions are polynomials of degree
-// at most N - 1, with N = max(N_s, N_t), so they are represented exactly on N
-// Gauss points (interpolation to this mesh is exact), and their product of
-// degree 2 N - 2 is integrated exactly by the N-point Gauss quadrature (exact
-// up to degree 2 N - 1).
+// A mesh on which weighted integrals (see weighted_integration_weights) of
+// products of two functions, each represented on `source` or `target`, are
+// computed exactly. In each dimension it has N = max(N_s, N_t) points, so both
+// functions are represented exactly on it (interpolation to this mesh is
+// exact), and:
+// - Legendre and Chebyshev: both functions are polynomials of degree at most
+//   N - 1, and their product of degree 2 N - 2 is integrated exactly by the
+//   N-point Gauss quadrature (exact up to degree 2 N - 1).
+// - Fourier: both functions have harmonics up to (N - 1) / 2, and their
+//   product, with harmonics up to N - 1, is integrated exactly by the N-point
+//   Equiangular quadrature (exact up to harmonic N - 1).
 template <Basis BasisType, size_t Dim>
 Mesh<Dim> exact_integration_mesh(const Mesh<Dim>& source,
                                  const Mesh<Dim>& target) {
@@ -114,21 +167,21 @@ Mesh<Dim> exact_integration_mesh(const Mesh<Dim>& source,
   for (size_t d = 0; d < Dim; ++d) {
     gsl::at(extents, d) = std::max(source.extents(d), target.extents(d));
   }
-  return Mesh<Dim>{extents, BasisType, Quadrature::Gauss};
+  return Mesh<Dim>{extents, BasisType, integration_quadrature<BasisType>};
 }
 
 // Weights for the integral of a function on `mesh` times the weight function
 // of `BasisType` in every dimension: the tensor product of the weights of the
-// Gauss quadrature of `BasisType`, which include the weight function. `mesh`
-// must be a Gauss mesh of `BasisType`, e.g. from exact_integration_mesh. The
-// weighted integral of `data` is `sum(weights * data)`.
+// quadrature of `BasisType`, which include the weight function. `mesh` must be
+// a mesh from exact_integration_mesh. The weighted integral of `data` is
+// `sum(weights * data)`.
 template <Basis BasisType, size_t Dim>
 DataVector weighted_integration_weights(const Mesh<Dim>& mesh) {
   DataVector weights(mesh.number_of_grid_points(), 1.0);
   for (size_t d = 0; d < Dim; ++d) {
     const DataVector weights_d =
-        compute_collocation_points_and_weights<BasisType, Quadrature::Gauss>(
-            mesh.extents(d))
+        compute_collocation_points_and_weights<
+            BasisType, integration_quadrature<BasisType>>(mesh.extents(d))
             .second;
     for (IndexIterator<Dim> i(mesh.extents()); i; ++i) {
       weights[i.collapsed_index()] *= weights_d[(*i)[d]];
@@ -194,35 +247,47 @@ void check_stacked(const DataVector& actual, const DataVector& expected,
   CHECK(max_error <= epsilon);
 }
 
-// Pairs of (source, target) meshes to test. In 1D all pairs of extents are
-// tested. In higher dimensions some random pairs are tested, plus hand-picked
-// pairs: one that refines the first dimension and coarsens the last (and keeps
-// the middle one in 3D) and its reverse, one that keeps every dimension, one
-// that coarsens every dimension beyond what the target quadrature integrates
-// exactly (see test_integral_is_conserved), and ones that refine from and
-// coarsen to the smallest allowed mesh. Extents range from the smallest number
-// of points the quadrature allows (1 for Gauss, 2 for GaussLobatto) to the
-// largest. If `target_at_least_as_fine` is true, only pairs where the target
-// has at least as many points as the source in every dimension are returned,
-// and the hand-picked pairs refine or keep every dimension.
+// Pairs of (source, target) meshes to test. In 1D all pairs of extents up to
+// max_all_pairs_extent_1d and the two largest extents are tested. In higher
+// dimensions some random pairs are tested, plus hand-picked pairs: one that
+// refines the first dimension and coarsens the last (and keeps the middle one
+// in 3D) and its reverse, one that keeps every dimension, one that coarsens
+// every dimension beyond what the target quadrature integrates exactly (see
+// quadrature_is_exact), and ones that refine from and coarsen to the smallest
+// allowed mesh. Extents range from the smallest number of points the
+// quadrature allows (1 for Gauss and Equiangular, 2 for GaussLobatto) to the
+// largest, in steps of extent_step. If `target_at_least_as_fine` is true, only
+// pairs where the target has at least as many points as the source in every
+// dimension are returned, and the hand-picked pairs refine or keep every
+// dimension.
 template <Basis BasisType, size_t Dim, typename Generator>
 std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> mesh_pairs(
     const Quadrature quadrature, const gsl::not_null<Generator*> generator,
     const bool target_at_least_as_fine) {
+  constexpr size_t step = extent_step<BasisType>;
   const size_t min_extent = limits::min(BasisType, quadrature);
   const size_t max_extent = limits::max(BasisType, quadrature);
+  // Map the hand-picked extents below to odd extents for Fourier
+  const auto adjust = [](const size_t extent) {
+    return step == 1 ? extent : 2 * extent - 1;
+  };
   const auto make_mesh = [&quadrature](const std::array<size_t, Dim>& extents) {
     return Mesh<Dim>{extents, BasisType, quadrature};
   };
   std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> result{};
   if constexpr (Dim == 1) {
-    for (size_t source_extent = min_extent; source_extent <= max_extent;
-         ++source_extent) {
-      for (size_t target_extent = target_at_least_as_fine ? source_extent
-                                                          : min_extent;
-           target_extent <= max_extent; ++target_extent) {
-        result.emplace_back(make_mesh({{source_extent}}),
-                            make_mesh({{target_extent}}));
+    std::vector<size_t> extents{};
+    for (size_t extent = min_extent; extent <= max_extent; extent += step) {
+      if (extent <= max_all_pairs_extent_1d or extent + 2 * step > max_extent) {
+        extents.push_back(extent);
+      }
+    }
+    for (const size_t source_extent : extents) {
+      for (const size_t target_extent : extents) {
+        if (not target_at_least_as_fine or target_extent >= source_extent) {
+          result.emplace_back(make_mesh({{source_extent}}),
+                              make_mesh({{target_extent}}));
+        }
       }
     }
   } else {
@@ -230,40 +295,47 @@ std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> mesh_pairs(
     std::array<size_t, Dim> source_extents{};
     std::array<size_t, Dim> target_extents{};
     for (size_t d = 0; d < Dim; ++d) {
-      gsl::at(source_extents, d) = 3 + d;
-      // (3, 4) -> (5, 3) in 2D and (3, 4, 5) -> (5, 4, 3) in 3D
+      gsl::at(source_extents, d) = adjust(3 + d);
+      // (3, 4) -> (5, 3) in 2D and (3, 4, 5) -> (5, 4, 3) in 3D before
+      // adjust, e.g. (5, 7) -> (9, 5) in 2D for Fourier
       gsl::at(target_extents, d) =
-          target_at_least_as_fine ? 5 + 2 * d : 5 - 2 * d / (Dim - 1);
+          adjust(target_at_least_as_fine ? 5 + 2 * d : 5 - 2 * d / (Dim - 1));
     }
     result.emplace_back(make_mesh(source_extents), make_mesh(target_extents));
     result.emplace_back(make_mesh(source_extents), make_mesh(source_extents));
     if (not target_at_least_as_fine) {
       result.emplace_back(make_mesh(target_extents), make_mesh(source_extents));
-      // An N_t-point quadrature integrates polynomials exactly up to degree
-      // 2 N_t - 1 (Gauss) or 2 N_t - 3 (GaussLobatto), less than N_s - 1 = 6
-      result.emplace_back(make_mesh(make_array<Dim>(size_t{7})),
-                          make_mesh(make_array<Dim>(size_t{3})));
+      // Beyond what the target quadrature integrates exactly (see
+      // quadrature_is_exact)
+      result.emplace_back(make_mesh(make_array<Dim>(adjust(7))),
+                          make_mesh(make_array<Dim>(adjust(3))));
     }
     // Refining from and coarsening to the smallest allowed mesh
     result.emplace_back(make_mesh(make_array<Dim>(min_extent)),
-                        make_mesh(make_array<Dim>(min_extent + 1)));
+                        make_mesh(make_array<Dim>(min_extent + step)));
     if (not target_at_least_as_fine) {
-      result.emplace_back(make_mesh(make_array<Dim>(min_extent + 1)),
+      result.emplace_back(make_mesh(make_array<Dim>(min_extent + step)),
                           make_mesh(make_array<Dim>(min_extent)));
     }
-    // Random pairs
-    const size_t max_random_extent = std::min(
-        max_extent, Dim == 2 ? max_random_extent_2d : max_random_extent_3d);
-    std::uniform_int_distribution<size_t> extent_dist(min_extent,
-                                                      max_random_extent);
+    // Random pairs, with extents min_extent + step * j for j in
+    // [0, max_random_j]
+    const size_t max_random_j =
+        (std::min(max_extent,
+                  Dim == 2 ? max_random_extent_2d : max_random_extent_3d) -
+         min_extent) /
+        step;
+    const auto extent = [&min_extent](const size_t j) {
+      return min_extent + step * j;
+    };
+    std::uniform_int_distribution<size_t> j_dist(0, max_random_j);
     for (size_t i = 0; i < number_of_random_mesh_pairs; ++i) {
       for (size_t d = 0; d < Dim; ++d) {
-        gsl::at(source_extents, d) = extent_dist(*generator);
-        gsl::at(target_extents, d) =
-            target_at_least_as_fine
-                ? std::uniform_int_distribution<size_t>(
-                      gsl::at(source_extents, d), max_random_extent)(*generator)
-                : extent_dist(*generator);
+        const size_t source_j = j_dist(*generator);
+        gsl::at(source_extents, d) = extent(source_j);
+        gsl::at(target_extents, d) = extent(
+            target_at_least_as_fine ? std::uniform_int_distribution<size_t>(
+                                          source_j, max_random_j)(*generator)
+                                    : j_dist(*generator));
       }
       result.emplace_back(make_mesh(source_extents), make_mesh(target_extents));
     }
@@ -405,14 +477,13 @@ void test_prolongation_is_interpolation(
 }
 
 // Projection keeps the weighted integral over the element (the integral for
-// Legendre), whether the target has more or fewer points than the source,
-// because it keeps the lowest (constant) mode.
+// Legendre and Fourier), whether the target has more or fewer points than the
+// source, because it keeps the lowest (constant) mode.
 //
 // As a control, interpolating to a coarser mesh does not (generically) keep the
 // weighted integral. This only holds if, in some dimension, the target
-// quadrature cannot integrate the source polynomial (degree N_s - 1) exactly:
-// an N_t-point quadrature is exact up to degree 2 N_t - 1 (Gauss) or
-// 2 N_t - 3 (GaussLobatto). Otherwise interpolation also keeps the weighted
+// quadrature cannot integrate the source functions exactly (see
+// quadrature_is_exact). Otherwise interpolation also keeps the weighted
 // integral.
 //
 // For Chebyshev, projecting to a coarser mesh does not (generically) keep the
@@ -446,11 +517,10 @@ void test_integral_is_conserved(const Quadrature quadrature,
     CHECK(integral(projected_data, target) == custom_approx(source_integral));
     bool target_quadrature_is_inexact = false;
     for (size_t d = 0; d < Dim; ++d) {
-      const size_t max_exact_degree = quadrature == Quadrature::Gauss
-                                          ? 2 * target.extents(d) - 1
-                                          : 2 * target.extents(d) - 3;
-      target_quadrature_is_inexact = target_quadrature_is_inexact or
-                                     source.extents(d) - 1 > max_exact_degree;
+      target_quadrature_is_inexact =
+          target_quadrature_is_inexact or
+          not quadrature_is_exact<BasisType>(quadrature, source.extents(d),
+                                             target.extents(d));
     }
     if (target_quadrature_is_inexact) {
       INFO("Interpolation to a coarser mesh does not conserve the integral");
@@ -536,9 +606,9 @@ void test_idempotence(const Quadrature quadrature,
 // The defining property of the (weighted) L2 projection P: the error f - P f is
 // orthogonal to every function on the target mesh, i.e. to every basis
 // function Phi_k with k_d < N_t,d. The weighted integrals are computed exactly
-// on a Gauss mesh. Unlike a check with the quadrature of the source or target
-// mesh, this also holds for GaussLobatto meshes, whose quadrature is not exact
-// for these integrals.
+// on the mesh from exact_integration_mesh. Unlike a check with the quadrature
+// of the source or target mesh, this also holds for GaussLobatto meshes, whose
+// quadrature is not exact for these integrals.
 template <Basis BasisType, size_t Dim, typename Generator>
 void test_galerkin_orthogonality(const Quadrature quadrature,
                                  const gsl::not_null<Generator*> generator) {
@@ -613,12 +683,12 @@ void test_l2_norm(const Quadrature quadrature,
 }
 
 // A massive quantity is a residual r_i = int f psi_i dV, where psi_i are the
-// Lagrange polynomials of the mesh. Its p-restriction (from a mesh to one with
-// at most as many points in every dimension) is the transpose of the
+// nodal basis functions of the mesh. Its p-restriction (from a mesh to one
+// with at most as many points in every dimension) is the transpose of the
 // prolongation in the opposite direction, which we check with the identity
 // <R r, u> = <r, P u> (Euclidean inner products) for random r and u. Since the
-// Lagrange polynomials on each mesh sum to one, the restriction also keeps the
-// sum of the residual, sum_i r_i = int f dV.
+// nodal basis functions on each mesh sum to one, the restriction also keeps
+// the sum of the residual, sum_i r_i = int f dV.
 template <Basis BasisType, size_t Dim, typename Generator>
 void test_massive_restriction(const Quadrature quadrature,
                               const gsl::not_null<Generator*> generator) {
@@ -653,7 +723,11 @@ void test_massive_restriction(const Quadrature quadrature,
 template <Basis BasisType, size_t Dim, typename Generator>
 void test_p_projection_for_dim(const Quadrature quadrature,
                                const gsl::not_null<Generator*> generator) {
-  test_monomials_exact<BasisType, Dim>(quadrature, generator);
+  if constexpr (BasisType != Basis::Fourier) {
+    // Monomials are not periodic. The basis function test checks that
+    // functions representable on both meshes are projected exactly.
+    test_monomials_exact<BasisType, Dim>(quadrature, generator);
+  }
   test_roundtrip<BasisType, Dim>(quadrature, generator);
   test_basis_functions<BasisType, Dim>(quadrature, generator);
   test_prolongation_is_interpolation<BasisType, Dim>(quadrature, generator);
@@ -668,7 +742,7 @@ void test_p_projection_for_dim(const Quadrature quadrature,
 template <Basis BasisType, typename Generator>
 void test_p_projection(const gsl::not_null<Generator*> generator) {
   CAPTURE(BasisType);
-  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+  for (const auto quadrature : quadratures<BasisType>()) {
     CAPTURE(quadrature);
     test_p_projection_for_dim<BasisType, 1>(quadrature, generator);
     test_p_projection_for_dim<BasisType, 2>(quadrature, generator);
@@ -682,5 +756,6 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
   MAKE_GENERATOR(generator);
   test_p_projection<Basis::Legendre>(make_not_null(&generator));
   test_p_projection<Basis::Chebyshev>(make_not_null(&generator));
+  test_p_projection<Basis::Fourier>(make_not_null(&generator));
 }
 }  // namespace Spectral
