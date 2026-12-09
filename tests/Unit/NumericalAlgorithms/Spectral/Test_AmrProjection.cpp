@@ -45,6 +45,7 @@
 #include "NumericalAlgorithms/SphericalHarmonics/Spherepack.hpp"
 #include "NumericalAlgorithms/SphericalHarmonics/SpherepackCache.hpp"
 #include "Utilities/Algorithm.hpp"
+#include "Utilities/Blas.hpp"
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
@@ -94,9 +95,12 @@ constexpr size_t max_all_pairs_extent_1d = 16;
 constexpr size_t max_random_extent_2d = 16;
 constexpr size_t max_random_extent_3d = 8;
 constexpr size_t number_of_random_mesh_pairs = 10;
-// Largest l_max of the tested spherical-harmonic meshes (surface and shell)
-constexpr size_t max_tested_l_surface = 12;
-constexpr size_t max_tested_l_shell = 8;
+// Largest l_max of the tested spherical-harmonic meshes (surface and shell).
+// All pairs of surface meshes with l_max up to max_all_pairs_l_surface are
+// tested.
+constexpr size_t max_tested_l_surface = 16;
+constexpr size_t max_all_pairs_l_surface = 10;
+constexpr size_t max_tested_l_shell = 10;
 constexpr size_t max_tested_radial_extent_shell = 10;
 
 struct ScalarVar : db::SimpleTag {
@@ -297,12 +301,9 @@ DataVector random_modal_data(const std::vector<Mode>& modes,
 
 // matrix * vector
 DataVector matrix_times_vector(const Matrix& matrix, const DataVector& vector) {
-  DataVector result(matrix.rows(), 0.0);
-  for (size_t j = 0; j < matrix.columns(); ++j) {
-    for (size_t i = 0; i < matrix.rows(); ++i) {
-      result[i] += matrix(i, j) * vector[j];
-    }
-  }
+  DataVector result(matrix.rows());
+  dgemv_('N', matrix.rows(), matrix.columns(), 1.0, matrix.data(),
+         matrix.spacing(), vector.data(), 1, 0.0, result.data(), 1);
   return result;
 }
 
@@ -769,15 +770,11 @@ DataVector apply_radial_matrix(const Matrix& radial_matrix,
   const size_t num_source_points = radial_matrix.columns();
   const size_t num_target_points = radial_matrix.rows();
   const size_t num_angular_points = data.size() / num_source_points;
-  DataVector result(num_target_points * num_angular_points, 0.0);
-  for (size_t a = 0; a < num_angular_points; ++a) {
-    for (size_t i = 0; i < num_target_points; ++i) {
-      for (size_t j = 0; j < num_source_points; ++j) {
-        result[i + num_target_points * a] +=
-            radial_matrix(i, j) * data[j + num_source_points * a];
-      }
-    }
-  }
+  // result (target points x angular points) = radial_matrix * data
+  DataVector result(num_target_points * num_angular_points);
+  dgemm_('N', 'N', num_target_points, num_angular_points, num_source_points,
+         1.0, radial_matrix.data(), radial_matrix.spacing(), data.data(),
+         num_source_points, 0.0, result.data(), num_target_points);
   return result;
 }
 
@@ -787,18 +784,12 @@ DataVector apply_radial_matrix(const Matrix& radial_matrix,
 DataVector apply_angular_matrix(const Matrix& angular_matrix,
                                 const DataVector& data,
                                 const size_t num_radial_points) {
-  const size_t num_source_points = angular_matrix.columns();
-  const size_t num_target_points = angular_matrix.rows();
-  DataVector result(num_radial_points * num_target_points, 0.0);
-  for (size_t a = 0; a < num_target_points; ++a) {
-    for (size_t b = 0; b < num_source_points; ++b) {
-      const double matrix_element = angular_matrix(a, b);
-      for (size_t r = 0; r < num_radial_points; ++r) {
-        result[r + num_radial_points * a] +=
-            matrix_element * data[r + num_radial_points * b];
-      }
-    }
-  }
+  // result (num_radial_points x target points) = data * trans(angular_matrix)
+  DataVector result(num_radial_points * angular_matrix.rows());
+  dgemm_('N', 'T', num_radial_points, angular_matrix.rows(),
+         angular_matrix.columns(), 1.0, data.data(), num_radial_points,
+         angular_matrix.data(), angular_matrix.spacing(), 0.0, result.data(),
+         num_radial_points);
   return result;
 }
 
@@ -832,18 +823,38 @@ Mesh<2> spherical_surface_mesh(const size_t l_max) {
 // The values of every Y_lm with l <= max_tested_l_surface (columns) at the
 // collocation points of the spherical-surface mesh with l_max = `l_max` (rows).
 // They are computed (with boost) independently of Spherepack, which the
-// projection uses.
+// projection uses. Since Y_lm(theta, phi) is f(theta) cos(m phi) for m >= 0
+// and f(theta) sin(|m| phi) for m < 0 (see ylm::real_spherical_harmonic), f is
+// evaluated with boost at the colatitudes of the mesh only.
 const Matrix& ylm_values(const size_t l_max) {
   static std::map<size_t, Matrix> cache{};
   auto it = cache.find(l_max);
   if (it == cache.end()) {
-    const auto x = logical_coordinates(spherical_surface_mesh(l_max));
-    Matrix values(get<0>(x).size(), num_ylm_modes(max_tested_l_surface));
-    for (const auto& mode : ylm_modes(max_tested_l_surface)) {
-      const DataVector ylm = ylm::real_spherical_harmonic(
-          get<0>(x), get<1>(x), mode.first, mode.second);
-      for (size_t i = 0; i < ylm.size(); ++i) {
-        values(i, ylm_mode_index(mode)) = ylm[i];
+    const Mesh<2> mesh = spherical_surface_mesh(l_max);
+    const auto x = logical_coordinates(mesh);
+    const size_t num_theta = mesh.extents(0);
+    const size_t num_phi = mesh.extents(1);
+    DataVector theta(num_theta);
+    for (size_t i = 0; i < num_theta; ++i) {
+      theta[i] = get<0>(x)[i];
+    }
+    Matrix values(mesh.number_of_grid_points(),
+                  num_ylm_modes(max_tested_l_surface));
+    for (const auto& [l, m] : ylm_modes(max_tested_l_surface)) {
+      const auto abs_m = static_cast<double>(std::abs(m));
+      // f(theta), at a longitude where the trigonometric factor is 1
+      const DataVector f = ylm::real_spherical_harmonic(
+          theta,
+          DataVector(num_theta, m < 0 ? std::numbers::pi / (2.0 * abs_m) : 0.0),
+          l, m);
+      const size_t k = ylm_mode_index({l, m});
+      for (size_t j = 0; j < num_phi; ++j) {
+        const double phi = get<1>(x)[num_theta * j];
+        const double trig =
+            m < 0 ? std::sin(abs_m * phi) : std::cos(abs_m * phi);
+        for (size_t i = 0; i < num_theta; ++i) {
+          values(i + num_theta * j, k) = f[i] * trig;
+        }
       }
     }
     it = cache.emplace(l_max, std::move(values)).first;
@@ -860,38 +871,41 @@ DataVector spherical_surface_weights(const size_t l_max) {
   return result;
 }
 
-// The matrix that interpolates functions with modes up to l_max = `l_source`
-// from the collocation points of the spherical-surface mesh with l_max =
-// `l_source` to those of the spherical-surface mesh with l_max = `l_target`. It
-// computes the coefficients of the Y_lm with the quadrature of the source mesh
-// (exact for these functions), and evaluates the sum of the Y_lm at the target
-// points.
-const Matrix& ylm_interpolation_matrix(const size_t l_source,
-                                       const size_t l_target) {
-  static std::map<std::pair<size_t, size_t>, Matrix> cache{};
-  auto it = cache.find({l_source, l_target});
+// The matrix that computes the coefficients of the Y_lm with
+// l <= max_tested_l_surface (rows, see ylm_mode_index) of functions with modes
+// up to l_max = `l_max` from their values at the collocation points of the
+// spherical-surface mesh with l_max = `l_max` (columns), with its quadrature
+// (exact for these functions). The rows of the Y_lm with l > l_max are zero.
+const Matrix& ylm_analysis_matrix(const size_t l_max) {
+  static std::map<size_t, Matrix> cache{};
+  auto it = cache.find(l_max);
   if (it == cache.end()) {
-    const Matrix& y_source = ylm_values(l_source);
-    const Matrix& y_target = ylm_values(l_target);
-    const DataVector weights = spherical_surface_weights(l_source);
-    const size_t num_modes = num_ylm_modes(l_source);
-    // Coefficients from values, and values from coefficients
-    Matrix analysis(num_modes, y_source.rows());
-    Matrix synthesis(y_target.rows(), num_modes);
-    for (size_t k = 0; k < num_modes; ++k) {
-      for (size_t b = 0; b < y_source.rows(); ++b) {
-        analysis(k, b) = y_source(b, k) * weights[b];
-      }
-      for (size_t a = 0; a < y_target.rows(); ++a) {
-        synthesis(a, k) = y_target(a, k);
+    const Matrix& y = ylm_values(l_max);
+    const DataVector weights = spherical_surface_weights(l_max);
+    Matrix analysis(y.columns(), y.rows(), 0.0);
+    for (size_t k = 0; k < num_ylm_modes(l_max); ++k) {
+      for (size_t b = 0; b < y.rows(); ++b) {
+        analysis(k, b) = y(b, k) * weights[b];
       }
     }
-    it = cache
-             .emplace(std::make_pair(l_source, l_target),
-                      Matrix(synthesis * analysis))
-             .first;
+    it = cache.emplace(l_max, std::move(analysis)).first;
   }
   return it->second;
+}
+
+// Interpolate functions with modes up to l_max = `l_source` from the
+// collocation points of the spherical-surface mesh with l_max = `l_source` to
+// those of the spherical-surface mesh with l_max = `l_target`, at each of
+// `num_radial_points` points in the fastest-varying dimension: compute the
+// coefficients of the Y_lm, and evaluate their sum at the target points.
+DataVector interpolate_ylm(const DataVector& data, const size_t l_source,
+                           const size_t l_target,
+                           const size_t num_radial_points) {
+  return apply_angular_matrix(
+      ylm_values(l_target),
+      apply_angular_matrix(ylm_analysis_matrix(l_source), data,
+                           num_radial_points),
+      num_radial_points);
 }
 
 // A random linear combination of the Y_lm with l <= `l_max` at the points of
@@ -936,17 +950,30 @@ class SphericalSurface {
   static constexpr size_t dim = 2;
   using Mode = YlmMode;
 
-  // All pairs of meshes with l_max in [2, max_tested_l_surface]
+  // All pairs of meshes with l_max up to max_all_pairs_l_surface, plus the
+  // pairs of every l_max up to max_tested_l_surface with the smallest and the
+  // largest l_max and with the l_max next to it
   template <typename Generator>
   std::vector<std::pair<Mesh<2>, Mesh<2>>> mesh_pairs(
       const gsl::not_null<Generator*> /*generator*/,
       const bool target_at_least_as_fine) const {
+    constexpr size_t min_l = limits::min_spherical_harmonic_mode;
+    const auto is_tested = [](const size_t l_source, const size_t l_target) {
+      const auto is_extreme = [](const size_t l) {
+        return l == min_l or l == max_tested_l_surface;
+      };
+      return (l_source <= max_all_pairs_l_surface and
+              l_target <= max_all_pairs_l_surface) or
+             is_extreme(l_source) or is_extreme(l_target) or
+             (l_target + 1 >= l_source and l_target <= l_source + 1);
+    };
     std::vector<std::pair<Mesh<2>, Mesh<2>>> result{};
-    for (size_t l_source = limits::min_spherical_harmonic_mode;
-         l_source <= max_tested_l_surface; ++l_source) {
-      for (size_t l_target = limits::min_spherical_harmonic_mode;
-           l_target <= max_tested_l_surface; ++l_target) {
-        if (not target_at_least_as_fine or l_target >= l_source) {
+    for (size_t l_source = min_l; l_source <= max_tested_l_surface;
+         ++l_source) {
+      for (size_t l_target = min_l; l_target <= max_tested_l_surface;
+           ++l_target) {
+        if (is_tested(l_source, l_target) and
+            (not target_at_least_as_fine or l_target >= l_source)) {
           result.emplace_back(spherical_surface_mesh(l_source),
                               spherical_surface_mesh(l_target));
         }
@@ -966,8 +993,7 @@ class SphericalSurface {
 
   static DataVector interpolate(const DataVector& data, const Mesh<2>& source,
                                 const Mesh<2>& target) {
-    return apply_angular_matrix(
-        ylm_interpolation_matrix(l_max(source), l_max(target)), data, 1);
+    return interpolate_ylm(data, l_max(source), l_max(target), 1);
   }
 
   static std::vector<Mode> modes(const Mesh<2>& mesh) {
@@ -1081,9 +1107,8 @@ class SphericalShell {
         interpolation_matrix(source.slice_through(0),
                              collocation_points(target.slice_through(0))),
         data);
-    return apply_angular_matrix(
-        ylm_interpolation_matrix(l_max(source), l_max(target)),
-        radially_interpolated, target.extents(0));
+    return interpolate_ylm(radially_interpolated, l_max(source), l_max(target),
+                           target.extents(0));
   }
 
   static std::vector<Mode> modes(const Mesh<3>& mesh) {
@@ -1560,8 +1585,10 @@ class FullCylinder {
 // harmonics (see ylm_values)
 using BallMode = std::tuple<size_t, size_t, int>;
 
-// Balls with up to this number of radial points are tested
-constexpr size_t max_tested_radial_extent_ball = 7;
+// Balls with up to this number of radial points are tested, all pairs of them
+// up to max_all_pairs_radial_extent_ball
+constexpr size_t max_tested_radial_extent_ball = 8;
+constexpr size_t max_all_pairs_radial_extent_ball = 7;
 
 // The ball with N_r radial points, and 2 N_r - 1 colatitudinal and 4 N_r - 3
 // longitudinal points (as required by IsValidDgMesh)
@@ -1720,7 +1747,9 @@ class FullSphere {
   static constexpr size_t dim = 3;
   using Mode = BallMode;
 
-  // All pairs of balls with up to max_tested_radial_extent_ball radial points
+  // All pairs of balls with up to max_all_pairs_radial_extent_ball radial
+  // points, plus the pairs of every ball up to max_tested_radial_extent_ball
+  // radial points with the smallest ball and with the balls next to it
   template <typename Generator>
   static std::vector<std::pair<Mesh<3>, Mesh<3>>> mesh_pairs(
       const gsl::not_null<Generator*> /*generator*/,
@@ -1732,7 +1761,13 @@ class FullSphere {
          ++source) {
       for (size_t target = min_extent; target <= max_tested_radial_extent_ball;
            ++target) {
-        if (not target_at_least_as_fine or target >= source) {
+        // (Pairs with the largest ball are expensive, since projecting its
+        // many modes dominates the run time of the test.)
+        const bool is_tested = (source <= max_all_pairs_radial_extent_ball and
+                                target <= max_all_pairs_radial_extent_ball) or
+                               source == min_extent or target == min_extent or
+                               (target + 1 >= source and target <= source + 1);
+        if (is_tested and (not target_at_least_as_fine or target >= source)) {
           result.emplace_back(ball_mesh(source), ball_mesh(target));
         }
       }
@@ -2351,15 +2386,18 @@ void test_spherical_harmonics(const gsl::not_null<Generator*> generator) {
     // integrates their products exactly
     const Matrix& y = ylm_values(l_max);
     const size_t num_modes = num_ylm_modes(l_max);
-    Matrix y_modes(y.rows(), num_modes);
     Matrix weighted_y_modes(y.rows(), num_modes);
     for (size_t k = 0; k < num_modes; ++k) {
       for (size_t a = 0; a < y.rows(); ++a) {
-        y_modes(a, k) = y(a, k);
         weighted_y_modes(a, k) = weights[a] * y(a, k);
       }
     }
-    const Matrix gram = blaze::trans(y_modes) * weighted_y_modes;
+    // gram = trans(y_modes) * weighted_y_modes, with y_modes the first
+    // num_modes columns of y
+    Matrix gram(num_modes, num_modes);
+    dgemm_('T', 'N', num_modes, num_modes, y.rows(), 1.0, y.data(), y.spacing(),
+           weighted_y_modes.data(), weighted_y_modes.spacing(), 0.0,
+           gram.data(), gram.spacing());
     double max_error = 0.0;
     for (size_t k = 0; k < num_modes; ++k) {
       for (size_t k2 = 0; k2 < num_modes; ++k2) {
