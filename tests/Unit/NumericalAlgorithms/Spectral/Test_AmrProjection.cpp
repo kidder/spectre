@@ -7,7 +7,10 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <map>
+#include <numbers>
 #include <random>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -34,8 +37,12 @@
 #include "NumericalAlgorithms/Spectral/Projection.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
+#include "NumericalAlgorithms/SphericalHarmonics/RealSphericalHarmonics.hpp"
+#include "NumericalAlgorithms/SphericalHarmonics/Spherepack.hpp"
+#include "NumericalAlgorithms/SphericalHarmonics/SpherepackCache.hpp"
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/Literals.hpp"
 #include "Utilities/MakeArray.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -48,14 +55,21 @@
 // exact interpolation and exact (weighted) integration:
 // - TensorProduct: the same basis (Legendre, Chebyshev or Fourier) in every
 //   dimension.
+// - SphericalSurface: 2D meshes with the SphericalHarmonic basis.
+// - SphericalShell: 3D spherical-shell meshes, a Legendre or Chebyshev radial
+//   dimension and SphericalHarmonic angular dimensions.
 //
 // The p-projection truncates (or zero-pads) the modes of the basis, so it is
 // the L2 projection with the weight function of the basis: w(x) = 1 for
-// Legendre and Fourier, and w(x) = 1 / sqrt(1 - x^2) for Chebyshev. Integrals,
-// inner products and norms in these tests use this weight function.
+// Legendre, Fourier and spherical harmonics (with the area element of the
+// sphere) and w(x) = 1 / sqrt(1 - x^2) for Chebyshev. Integrals, inner
+// products and norms in these tests use this weight function.
 //
 // Fourier meshes use Equiangular quadrature and, as for AMR, an odd number of
-// points N = 2 M + 1, which represents all harmonics up to M.
+// points N = 2 M + 1, which represents all harmonics up to M. Spherical
+// harmonic meshes have L + 1 (Gauss) points in theta and 2 L + 1
+// (Equiangular) points in phi, and represent the real spherical harmonics
+// Y_lm with l <= L (and |m| <= l).
 namespace Spectral {
 namespace {
 // In 1D, all pairs of extents up to this value are tested, plus pairs with the
@@ -66,6 +80,10 @@ constexpr size_t max_all_pairs_extent_1d = 41;
 constexpr size_t max_random_extent_2d = 12;
 constexpr size_t max_random_extent_3d = 8;
 constexpr size_t number_of_random_mesh_pairs = 6;
+// Largest l_max of the tested spherical-harmonic meshes (surface and shell)
+constexpr size_t max_tested_l_surface = 10;
+constexpr size_t max_tested_l_shell = 8;
+constexpr size_t max_tested_radial_extent_shell = 8;
 
 struct ScalarVar : db::SimpleTag {
   using type = Scalar<DataVector>;
@@ -389,6 +407,403 @@ class TensorProduct {
 };
 
 // ---------------------------------------------------------------------------
+// Spherical-harmonic meshes
+// ---------------------------------------------------------------------------
+
+// Interpolation of each point of the radial (fastest-varying) dimension of
+// `data` with `radial_matrix`, leaving the other dimensions unchanged
+DataVector apply_radial_matrix(const Matrix& radial_matrix,
+                               const DataVector& data) {
+  const size_t num_source_points = radial_matrix.columns();
+  const size_t num_target_points = radial_matrix.rows();
+  const size_t num_angular_points = data.size() / num_source_points;
+  DataVector result(num_target_points * num_angular_points, 0.0);
+  for (size_t a = 0; a < num_angular_points; ++a) {
+    for (size_t i = 0; i < num_target_points; ++i) {
+      for (size_t j = 0; j < num_source_points; ++j) {
+        result[i + num_target_points * a] +=
+            radial_matrix(i, j) * data[j + num_source_points * a];
+      }
+    }
+  }
+  return result;
+}
+
+// Interpolation of the angular (slowest-varying) dimensions of `data`, with
+// `num_radial_points` points in the fastest-varying dimension, with
+// `angular_matrix`
+DataVector apply_angular_matrix(const Matrix& angular_matrix,
+                                const DataVector& data,
+                                const size_t num_radial_points) {
+  const size_t num_source_points = angular_matrix.columns();
+  const size_t num_target_points = angular_matrix.rows();
+  DataVector result(num_radial_points * num_target_points, 0.0);
+  for (size_t a = 0; a < num_target_points; ++a) {
+    for (size_t b = 0; b < num_source_points; ++b) {
+      const double matrix_element = angular_matrix(a, b);
+      for (size_t r = 0; r < num_radial_points; ++r) {
+        result[r + num_radial_points * a] +=
+            matrix_element * data[r + num_radial_points * b];
+      }
+    }
+  }
+  return result;
+}
+
+// A real spherical harmonic Y_lm, see ylm::real_spherical_harmonic
+using YlmMode = std::pair<size_t, int>;
+
+size_t num_ylm_modes(const size_t l_max) { return square(l_max + 1); }
+
+// The column of Y_lm in the matrices of ylm_values
+size_t ylm_mode_index(const YlmMode& mode) {
+  return square(mode.first) + mode.first + static_cast<size_t>(mode.second);
+}
+
+std::vector<YlmMode> ylm_modes(const size_t l_max) {
+  std::vector<YlmMode> result{};
+  for (size_t l = 0; l <= l_max; ++l) {
+    for (size_t i = 0; i <= 2 * l; ++i) {
+      result.emplace_back(l, static_cast<int>(i) - static_cast<int>(l));
+    }
+  }
+  return result;
+}
+
+// The 2D mesh on the sphere with l_max = `l_max`
+Mesh<2> spherical_surface_mesh(const size_t l_max) {
+  return Mesh<2>{{{l_max + 1, 2 * l_max + 1}},
+                 bases::spherical_surface,
+                 {{Quadrature::Gauss, Quadrature::Equiangular}}};
+}
+
+// The values of every Y_lm with l <= max_tested_l_surface (columns) at the
+// collocation points of the spherical-surface mesh with l_max = `l_max` (rows).
+// They are computed (with boost) independently of Spherepack, which the
+// projection uses.
+const Matrix& ylm_values(const size_t l_max) {
+  static std::map<size_t, Matrix> cache{};
+  auto it = cache.find(l_max);
+  if (it == cache.end()) {
+    const auto x = logical_coordinates(spherical_surface_mesh(l_max));
+    Matrix values(get<0>(x).size(), num_ylm_modes(max_tested_l_surface));
+    for (const auto& mode : ylm_modes(max_tested_l_surface)) {
+      const DataVector ylm = ylm::real_spherical_harmonic(
+          get<0>(x), get<1>(x), mode.first, mode.second);
+      for (size_t i = 0; i < ylm.size(); ++i) {
+        values(i, ylm_mode_index(mode)) = ylm[i];
+      }
+    }
+    it = cache.emplace(l_max, std::move(values)).first;
+  }
+  return it->second;
+}
+
+// The quadrature weights of the spherical-surface mesh with l_max = `l_max`,
+// for the integral over the sphere
+DataVector spherical_surface_weights(const size_t l_max) {
+  const auto& weights = ylm::get_spherepack_cache(l_max).integration_weights();
+  DataVector result(weights.size());
+  std::ranges::copy(weights, result.begin());
+  return result;
+}
+
+// The matrix that interpolates functions with modes up to l_max = `l_source`
+// from the collocation points of the spherical-surface mesh with l_max =
+// `l_source` to those of the spherical-surface mesh with l_max = `l_target`. It
+// computes the coefficients of the Y_lm with the quadrature of the source mesh
+// (exact for these functions), and evaluates the sum of the Y_lm at the target
+// points.
+const Matrix& ylm_interpolation_matrix(const size_t l_source,
+                                       const size_t l_target) {
+  static std::map<std::pair<size_t, size_t>, Matrix> cache{};
+  auto it = cache.find({l_source, l_target});
+  if (it == cache.end()) {
+    const Matrix& y_source = ylm_values(l_source);
+    const Matrix& y_target = ylm_values(l_target);
+    const DataVector weights = spherical_surface_weights(l_source);
+    const size_t num_modes = num_ylm_modes(l_source);
+    // Coefficients from values, and values from coefficients
+    Matrix analysis(num_modes, y_source.rows());
+    Matrix synthesis(y_target.rows(), num_modes);
+    for (size_t k = 0; k < num_modes; ++k) {
+      for (size_t b = 0; b < y_source.rows(); ++b) {
+        analysis(k, b) = y_source(b, k) * weights[b];
+      }
+      for (size_t a = 0; a < y_target.rows(); ++a) {
+        synthesis(a, k) = y_target(a, k);
+      }
+    }
+    it = cache
+             .emplace(std::make_pair(l_source, l_target),
+                      Matrix(synthesis * analysis))
+             .first;
+  }
+  return it->second;
+}
+
+// A random linear combination of the Y_lm with l <= `l_max` at the points of
+// the spherical-surface mesh with l_max = `l_max`, for each of
+// `num_radial_points` points in the fastest-varying dimension
+template <typename Generator>
+DataVector random_ylm_data(const size_t l_max, const size_t num_radial_points,
+                           const gsl::not_null<Generator*> generator) {
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const Matrix& y = ylm_values(l_max);
+  const size_t num_modes = num_ylm_modes(l_max);
+  const auto coefficients = make_with_random_values<DataVector>(
+      generator, make_not_null(&dist), num_radial_points * num_modes);
+  DataVector result(num_radial_points * y.rows(), 0.0);
+  for (size_t k = 0; k < num_modes; ++k) {
+    for (size_t r = 0; r < num_radial_points; ++r) {
+      for (size_t a = 0; a < y.rows(); ++a) {
+        result[r + num_radial_points * a] +=
+            coefficients[r + num_radial_points * k] * y(a, k);
+      }
+    }
+  }
+  return result;
+}
+
+// Whether the quadrature of the spherical-surface mesh with l_max = `l_target`
+// integrates every function with modes up to l_max = `l_source` exactly. The
+// Gauss quadrature in theta with L + 1 points integrates polynomials in
+// cos(theta) up to degree 2 L + 1, and the Equiangular quadrature in phi with 2
+// L + 1 points integrates harmonics up to 2 L, so this holds for l_source <= 2
+// L.
+bool ylm_quadrature_is_exact(const size_t l_source, const size_t l_target) {
+  return l_source <= 2 * l_target;
+}
+
+size_t l_max(const Mesh<2>& mesh) { return mesh.extents(0) - 1; }
+size_t l_max(const Mesh<3>& mesh) { return mesh.extents(1) - 1; }
+
+// 2D meshes on the sphere, with the SphericalHarmonic basis
+class SphericalSurface {
+ public:
+  static constexpr size_t dim = 2;
+  using Mode = YlmMode;
+
+  // All pairs of meshes with l_max in [2, max_tested_l_surface]
+  template <typename Generator>
+  std::vector<std::pair<Mesh<2>, Mesh<2>>> mesh_pairs(
+      const gsl::not_null<Generator*> /*generator*/,
+      const bool target_at_least_as_fine) const {
+    std::vector<std::pair<Mesh<2>, Mesh<2>>> result{};
+    for (size_t l_source = limits::min_spherical_harmonic_mode;
+         l_source <= max_tested_l_surface; ++l_source) {
+      for (size_t l_target = limits::min_spherical_harmonic_mode;
+           l_target <= max_tested_l_surface; ++l_target) {
+        if (not target_at_least_as_fine or l_target >= l_source) {
+          result.emplace_back(spherical_surface_mesh(l_source),
+                              spherical_surface_mesh(l_target));
+        }
+      }
+    }
+    return result;
+  }
+
+  // Not every set of values at the grid points is representable on the mesh
+  // (there are (L + 1) (2 L + 1) points but only (L + 1)^2 modes), so this is
+  // a random linear combination of the Y_lm.
+  template <typename Generator>
+  DataVector random_data(const Mesh<2>& mesh,
+                         const gsl::not_null<Generator*> generator) const {
+    return random_ylm_data(l_max(mesh), 1, generator);
+  }
+
+  static DataVector interpolate(const DataVector& data, const Mesh<2>& source,
+                                const Mesh<2>& target) {
+    return apply_angular_matrix(
+        ylm_interpolation_matrix(l_max(source), l_max(target)), data, 1);
+  }
+
+  static std::vector<Mode> modes(const Mesh<2>& mesh) {
+    return ylm_modes(l_max(mesh));
+  }
+
+  static bool represents(const Mesh<2>& mesh, const Mode& mode) {
+    return mode.first <= l_max(mesh);
+  }
+
+  static auto basis_functions(const Mesh<2>& mesh) {
+    return [&y = ylm_values(l_max(mesh))](const Mode& mode) {
+      DataVector result(y.rows());
+      for (size_t a = 0; a < y.rows(); ++a) {
+        result[a] = y(a, ylm_mode_index(mode));
+      }
+      return result;
+    };
+  }
+
+  // Integrals over the sphere of products of two functions with modes up to
+  // L are computed exactly by the quadrature of the mesh with l_max = L (see
+  // ylm_quadrature_is_exact), and the functions are represented exactly on it
+  static Mesh<2> integration_mesh(const Mesh<2>& source,
+                                  const Mesh<2>& target) {
+    return spherical_surface_mesh(std::max(l_max(source), l_max(target)));
+  }
+
+  static DataVector integration_weights(const Mesh<2>& mesh) {
+    return spherical_surface_weights(l_max(mesh));
+  }
+
+  static bool quadrature_is_exact(const Mesh<2>& source,
+                                  const Mesh<2>& target) {
+    return ylm_quadrature_is_exact(l_max(source), l_max(target));
+  }
+};
+
+// 3D spherical-shell meshes: a radial dimension with the basis `I1Basis`
+// (Legendre or Chebyshev) and the given quadrature, and SphericalHarmonic
+// angular dimensions, see bases::spherical_shell
+template <Basis I1Basis>
+class SphericalShell {
+ public:
+  static constexpr size_t dim = 3;
+  // The basis function Phi_i(r) Y_lm(theta, phi) as (i, l, m)
+  using Mode = std::tuple<size_t, size_t, int>;
+
+  explicit SphericalShell(const Quadrature radial_quadrature)
+      : radial_quadrature_(radial_quadrature) {}
+
+  Mesh<3> mesh(const size_t num_radial_points, const size_t l_max) const {
+    return Mesh<3>{
+        {{num_radial_points, l_max + 1, 2 * l_max + 1}},
+        bases::spherical_shell<I1Basis>,
+        {{radial_quadrature_, Quadrature::Gauss, Quadrature::Equiangular}}};
+  }
+
+  // Hand-picked pairs that refine, coarsen or keep the radial and angular
+  // resolution independently, plus random pairs
+  template <typename Generator>
+  std::vector<std::pair<Mesh<3>, Mesh<3>>> mesh_pairs(
+      const gsl::not_null<Generator*> generator,
+      const bool target_at_least_as_fine) const {
+    const size_t min_n = limits::min(I1Basis, radial_quadrature_);
+    const size_t min_l = limits::min_spherical_harmonic_mode;
+    std::vector<std::pair<Mesh<3>, Mesh<3>>> result{};
+    const auto add = [&result, &target_at_least_as_fine, this](
+                         const size_t source_n, const size_t source_l,
+                         const size_t target_n, const size_t target_l) {
+      if (not target_at_least_as_fine or
+          (target_n >= source_n and target_l >= source_l)) {
+        result.emplace_back(mesh(source_n, source_l), mesh(target_n, target_l));
+      }
+    };
+    // Hand-picked pairs
+    for (const size_t target_n : {min_n, 4_st, 6_st}) {
+      for (const size_t target_l : {min_l, 4_st, 6_st}) {
+        add(4, 4, target_n, target_l);
+      }
+    }
+    // Random pairs
+    const auto random = [&generator](const size_t min, const size_t max) {
+      return std::uniform_int_distribution<size_t>(min, max)(*generator);
+    };
+    for (size_t i = 0; i < number_of_random_mesh_pairs; ++i) {
+      const size_t source_n = random(min_n, max_tested_radial_extent_shell);
+      const size_t source_l = random(min_l, max_tested_l_shell);
+      add(source_n, source_l,
+          random(target_at_least_as_fine ? source_n : min_n,
+                 max_tested_radial_extent_shell),
+          random(target_at_least_as_fine ? source_l : min_l,
+                 max_tested_l_shell));
+    }
+    return result;
+  }
+
+  // At each radial grid point a random linear combination of the Y_lm (see
+  // SphericalSurface::random_data)
+  template <typename Generator>
+  DataVector random_data(const Mesh<3>& mesh,
+                         const gsl::not_null<Generator*> generator) const {
+    return random_ylm_data(l_max(mesh), mesh.extents(0), generator);
+  }
+
+  // Barycentric interpolation in the radial dimension and interpolation of the
+  // Y_lm in the angular dimensions
+  static DataVector interpolate(const DataVector& data, const Mesh<3>& source,
+                                const Mesh<3>& target) {
+    const DataVector radially_interpolated = apply_radial_matrix(
+        interpolation_matrix(source.slice_through(0),
+                             collocation_points(target.slice_through(0))),
+        data);
+    return apply_angular_matrix(
+        ylm_interpolation_matrix(l_max(source), l_max(target)),
+        radially_interpolated, target.extents(0));
+  }
+
+  static std::vector<Mode> modes(const Mesh<3>& mesh) {
+    std::vector<Mode> result{};
+    for (const auto& [l, m] : ylm_modes(l_max(mesh))) {
+      for (size_t i = 0; i < mesh.extents(0); ++i) {
+        result.emplace_back(i, l, m);
+      }
+    }
+    return result;
+  }
+
+  static bool represents(const Mesh<3>& mesh, const Mode& mode) {
+    return std::get<0>(mode) < mesh.extents(0) and
+           std::get<1>(mode) <= l_max(mesh);
+  }
+
+  static auto basis_functions(const Mesh<3>& mesh) {
+    return [r = collocation_points(mesh.slice_through(0)),
+            &y = ylm_values(l_max(mesh))](const Mode& mode) {
+      const DataVector radial =
+          compute_basis_function_value<I1Basis>(std::get<0>(mode), r);
+      const size_t k = ylm_mode_index({std::get<1>(mode), std::get<2>(mode)});
+      DataVector result(r.size() * y.rows());
+      for (size_t a = 0; a < y.rows(); ++a) {
+        for (size_t i = 0; i < r.size(); ++i) {
+          result[i + r.size() * a] = radial[i] * y(a, k);
+        }
+      }
+      return result;
+    };
+  }
+
+  // Gauss quadrature in the radial dimension (see TensorProduct) and the
+  // sphere mesh in the angular dimensions (see SphericalSurface)
+  static Mesh<3> integration_mesh(const Mesh<3>& source,
+                                  const Mesh<3>& target) {
+    return Mesh<3>{
+        {{std::max(source.extents(0), target.extents(0)),
+          std::max(source.extents(1), target.extents(1)),
+          std::max(source.extents(2), target.extents(2))}},
+        bases::spherical_shell<I1Basis>,
+        {{Quadrature::Gauss, Quadrature::Gauss, Quadrature::Equiangular}}};
+  }
+
+  static DataVector integration_weights(const Mesh<3>& mesh) {
+    const DataVector radial_weights =
+        compute_collocation_points_and_weights<I1Basis, Quadrature::Gauss>(
+            mesh.extents(0))
+            .second;
+    const DataVector angular_weights = spherical_surface_weights(l_max(mesh));
+    DataVector weights(mesh.number_of_grid_points());
+    for (size_t a = 0; a < angular_weights.size(); ++a) {
+      for (size_t i = 0; i < radial_weights.size(); ++i) {
+        weights[i + radial_weights.size() * a] =
+            radial_weights[i] * angular_weights[a];
+      }
+    }
+    return weights;
+  }
+
+  bool quadrature_is_exact(const Mesh<3>& source, const Mesh<3>& target) const {
+    return polynomial_quadrature_is_exact(radial_quadrature_, target.extents(0),
+                                          source.extents(0) - 1) and
+           ylm_quadrature_is_exact(l_max(source), l_max(target));
+  }
+
+ private:
+  Quadrature radial_quadrature_;
+};
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -510,8 +925,8 @@ void test_prolongation_is_interpolation(
 }
 
 // Projection keeps the weighted integral over the element (the integral for
-// Legendre and Fourier), whether the target has more or fewer points than the
-// source, because it keeps the lowest (constant) mode.
+// Legendre, Fourier and spherical harmonics), whether the target has more or
+// fewer points than the source, because it keeps the lowest (constant) mode.
 //
 // As a control, interpolating to a coarser mesh does not (generically) keep the
 // weighted integral. This only holds if the target quadrature cannot integrate
@@ -765,6 +1180,52 @@ void test_tensor_product(const gsl::not_null<Generator*> generator) {
   }
 }
 
+template <Basis I1Basis, typename Generator>
+void test_spherical_shells(const gsl::not_null<Generator*> generator) {
+  for (const auto radial_quadrature :
+       {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    CAPTURE(I1Basis);
+    CAPTURE(radial_quadrature);
+    test_family(SphericalShell<I1Basis>{radial_quadrature}, generator);
+  }
+}
+
+template <typename Generator>
+void test_spherical_harmonics(const gsl::not_null<Generator*> generator) {
+  CAPTURE(Basis::SphericalHarmonic);
+  // Sanity checks of the reference spherical harmonics and weights, which are
+  // computed independently of the projection code
+  for (size_t l_max = limits::min_spherical_harmonic_mode;
+       l_max <= max_tested_l_surface; ++l_max) {
+    CAPTURE(l_max);
+    const DataVector weights = spherical_surface_weights(l_max);
+    CHECK(sum(weights) == approx(4.0 * std::numbers::pi));
+    // The Y_lm with l <= l_max are orthonormal with the quadrature, since it
+    // integrates their products exactly
+    const Matrix& y = ylm_values(l_max);
+    const size_t num_modes = num_ylm_modes(l_max);
+    Matrix y_modes(y.rows(), num_modes);
+    Matrix weighted_y_modes(y.rows(), num_modes);
+    for (size_t k = 0; k < num_modes; ++k) {
+      for (size_t a = 0; a < y.rows(); ++a) {
+        y_modes(a, k) = y(a, k);
+        weighted_y_modes(a, k) = weights[a] * y(a, k);
+      }
+    }
+    const Matrix gram = blaze::trans(y_modes) * weighted_y_modes;
+    double max_error = 0.0;
+    for (size_t k = 0; k < num_modes; ++k) {
+      for (size_t k2 = 0; k2 < num_modes; ++k2) {
+        max_error =
+            std::max(max_error, std::abs(gram(k, k2) - (k == k2 ? 1.0 : 0.0)));
+      }
+    }
+    CHECK(max_error < 1.e-13);
+  }
+  test_family(SphericalSurface{}, generator);
+  test_spherical_shells<Basis::Legendre>(generator);
+  test_spherical_shells<Basis::Chebyshev>(generator);
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
@@ -773,5 +1234,6 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
   test_tensor_product<Basis::Legendre>(make_not_null(&generator));
   test_tensor_product<Basis::Chebyshev>(make_not_null(&generator));
   test_tensor_product<Basis::Fourier>(make_not_null(&generator));
+  test_spherical_harmonics(make_not_null(&generator));
 }
 }  // namespace Spectral
