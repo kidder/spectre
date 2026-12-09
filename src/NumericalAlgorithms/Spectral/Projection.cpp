@@ -129,6 +129,9 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
       minimum_number_of_points<Basis::Chebyshev, Quadrature::Gauss>;
   constexpr size_t max_points_f =
       maximum_number_of_points<Basis::Fourier, Quadrature::Equiangular>;
+  // Fourier meshes may have a single point (the zeroth harmonic only)
+  constexpr size_t min_points_f =
+      minimum_number_of_points<Basis::Fourier, Quadrature::Equiangular>;
   verify_meshes(parent_mesh, child_mesh, size);
 
   if (operand_is_massive) {
@@ -178,8 +181,8 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                                     SegmentSize::Full);
             });
     const static auto cache_fourier =
-        make_runtime_cache<CacheRange<2_st, max_points_f + 1>,
-                           CacheRange<2_st, max_points_f + 1>>(
+        make_runtime_cache<CacheRange<min_points_f, max_points_f + 1>,
+                           CacheRange<min_points_f, max_points_f + 1>>(
             [compute_matrix](const size_t n_parent, const size_t n_child) {
               return compute_matrix(Basis::Fourier, Quadrature::Equiangular,
                                     n_parent, Basis::Fourier,
@@ -259,8 +262,8 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                                       Basis::Chebyshev, q_child, n_child);
               });
       const static auto cache_fourier =
-          make_runtime_cache<CacheRange<2_st, max_points_f + 1>,
-                             CacheRange<2_st, max_points_f + 1>>(
+          make_runtime_cache<CacheRange<min_points_f, max_points_f + 1>,
+                             CacheRange<min_points_f, max_points_f + 1>>(
               [compute_matrix](const size_t n_parent, const size_t n_child) {
                 return compute_matrix(Basis::Fourier, Quadrature::Equiangular,
                                       n_parent, Basis::Fourier,
