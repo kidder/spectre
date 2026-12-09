@@ -45,6 +45,15 @@ bool needs_projection(const Mesh<Dim>& mesh1, const Mesh<Dim>& mesh2,
  * sometimes referred to as a "restriction operator" and the
  * `projection_matrix_parent_to_child` as a "prolongation operator".
  *
+ * \par Chebyshev basis
+ * Meshes with the Chebyshev basis support only p-refinement (`size` must be
+ * `Full`). The projection truncates (or zero-pads) the Chebyshev modes, which
+ * is the L2 projection with the Chebyshev weight function
+ * \f$1/\sqrt{1-x^2}\f$. Unlike the (unweighted) L2 projection used for the
+ * Legendre basis, it therefore does not conserve the integral
+ * \f$\int f(x) \mathrm{d}x\f$ when restricting to fewer points, but the
+ * weighted integral \f$\int f(x) / \sqrt{1-x^2} \mathrm{d}x\f$.
+ *
  * \par Massive quantities
  * If the quantity that should be projected is not a function over the
  * computational grid but a "massive" residual, i.e. a quantity
@@ -68,13 +77,14 @@ bool needs_projection(const Mesh<Dim>& mesh1, const Mesh<Dim>& mesh2,
  *
  * \note This and the other matrix-returning projection functions in this file
  * (projection_matrix_parent_to_child(), projection_matrices()) only support
- * tensor-product bases (Legendre, Fourier, ZernikeB2). They cannot be used for
- * spherical-shell meshes that use the `SphericalHarmonic` basis, because the
- * angular projection couples the \f$\theta\f$ and \f$\phi\f$ directions and so
- * cannot be expressed as the per-dimension matrices these functions return. Use
- * Spectral::project() instead whenever spherical-shell meshes must be
- * supported; it dispatches to these matrices for tensor-product meshes and to a
- * Spherepack-based angular projection for spherical-shell meshes.
+ * tensor-product bases (Legendre, Chebyshev, Fourier, ZernikeB2). They cannot
+ * be used for spherical-shell meshes that use the `SphericalHarmonic` basis,
+ * because the angular projection couples the \f$\theta\f$ and \f$\phi\f$
+ * directions and so cannot be expressed as the per-dimension matrices these
+ * functions return. Use Spectral::project() instead whenever spherical-shell
+ * meshes must be supported; it dispatches to these matrices for tensor-product
+ * meshes and to a Spherepack-based angular projection for spherical-shell
+ * meshes.
  */
 const Matrix& projection_matrix_child_to_parent(
     const Mesh<1>& child_mesh, const Mesh<1>& parent_mesh, SegmentSize size,

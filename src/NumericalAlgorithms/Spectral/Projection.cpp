@@ -42,12 +42,19 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
                    const SegmentSize size) {
   constexpr size_t max_points_l =
       maximum_number_of_points<Basis::Legendre, Quadrature::GaussLobatto>;
+  constexpr size_t max_points_c =
+      maximum_number_of_points<Basis::Chebyshev, Quadrature::GaussLobatto>;
   constexpr size_t max_points_f =
       maximum_number_of_points<Basis::Fourier, Quadrature::Equiangular>;
 
   // Legendre with Legendre (any segment size)
   const bool both_legendre = parent_mesh.basis(0) == Basis::Legendre and
                              child_mesh.basis(0) == Basis::Legendre;
+
+  // Chebyshev with Chebyshev (full segment only)
+  const bool both_chebyshev = parent_mesh.basis(0) == Basis::Chebyshev and
+                              child_mesh.basis(0) == Basis::Chebyshev and
+                              size == SegmentSize::Full;
 
   // Fourier with Fourier (full segment only)
   const bool both_fourier = parent_mesh.basis(0) == Basis::Fourier and
@@ -75,17 +82,22 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
       parent_mesh.quadrature(0) == Quadrature::Equiangular and
       child_mesh.basis(0) == Basis::Fourier and size == SegmentSize::Full;
 
-  ASSERT(both_legendre or both_fourier or both_zernike or fourier_zernike or
-             zernike_fourier,
+  ASSERT(both_legendre or both_chebyshev or both_fourier or both_zernike or
+             fourier_zernike or zernike_fourier,
          "Unsupported projection combination. Supported: Legendre <-> Legendre "
-         "or Fourier <-> Fourier (where ZernikeB2 with Equiangular quadrature "
-         "also works) with no h-refinement (size must be Full). Got parent: "
+         "(any size), or Chebyshev <-> Chebyshev or Fourier <-> Fourier (where "
+         "ZernikeB2 with Equiangular quadrature also works) with no "
+         "h-refinement (size must be Full). Got parent: "
              << parent_mesh << ", child: " << child_mesh << ", size: " << size);
 
-  ASSERT((both_legendre and (parent_mesh.extents(0) <= max_points_l and
-                             child_mesh.extents(0) <= max_points_l)) or
-             (parent_mesh.extents(0) <= max_points_f and
-              child_mesh.extents(0) <= max_points_f),
+  [[maybe_unused]] size_t max_points = max_points_f;
+  if (both_legendre) {
+    max_points = max_points_l;
+  } else if (both_chebyshev) {
+    max_points = max_points_c;
+  }
+  ASSERT(parent_mesh.extents(0) <= max_points and
+             child_mesh.extents(0) <= max_points,
          "Mesh has more points than supported by its quadrature.");
 }
 }  // namespace
@@ -111,6 +123,10 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
   // meshes have at least two, so those entries are never requested)
   constexpr size_t min_points_l =
       minimum_number_of_points<Basis::Legendre, Quadrature::Gauss>;
+  constexpr size_t max_points_c =
+      maximum_number_of_points<Basis::Chebyshev, Quadrature::GaussLobatto>;
+  constexpr size_t min_points_c =
+      minimum_number_of_points<Basis::Chebyshev, Quadrature::Gauss>;
   constexpr size_t max_points_f =
       maximum_number_of_points<Basis::Fourier, Quadrature::Equiangular>;
   verify_meshes(parent_mesh, child_mesh, size);
@@ -148,9 +164,22 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                                 Basis::Legendre, q_child, n_child,
                                 local_child_size);
         });
+    const static auto cache_chebyshev =
+        make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                            Quadrature::GaussLobatto>,
+                           CacheRange<min_points_c, max_points_c + 1>,
+                           CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                            Quadrature::GaussLobatto>,
+                           CacheRange<min_points_c, max_points_c + 1>>(
+            [compute_matrix](const Quadrature q_parent, const size_t n_parent,
+                             const Quadrature q_child, const size_t n_child) {
+              return compute_matrix(Basis::Chebyshev, q_parent, n_parent,
+                                    Basis::Chebyshev, q_child, n_child,
+                                    SegmentSize::Full);
+            });
     const static auto cache_fourier =
         make_runtime_cache<CacheRange<2_st, max_points_f + 1>,
-                          CacheRange<2_st, max_points_f + 1>>(
+                           CacheRange<2_st, max_points_f + 1>>(
             [compute_matrix](const size_t n_parent, const size_t n_child) {
               return compute_matrix(Basis::Fourier, Quadrature::Equiangular,
                                     n_parent, Basis::Fourier,
@@ -161,6 +190,9 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
       return cache_legendre(parent_mesh.quadrature(0), parent_mesh.extents(0),
                             child_mesh.quadrature(0), child_mesh.extents(0),
                             size);
+    } else if (parent_mesh.basis(0) == Basis::Chebyshev) {
+      return cache_chebyshev(parent_mesh.quadrature(0), parent_mesh.extents(0),
+                             child_mesh.quadrature(0), child_mesh.extents(0));
     } else {
       // Both Fourier and ZernikeB2 get here
       // In terms of angular interpolation, ZernikeB2 with Equiangular
@@ -182,7 +214,9 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                                       quadrature_mortar);
 
             // The projection in spectral space is just a truncation
-            // of the modes.
+            // of the modes. For the Chebyshev basis this is the L2 projection
+            // with the Chebyshev weight function, which (unlike the
+            // unweighted L2 projection) does not conserve the integral.
             const auto& spectral_to_grid_element =
                 modal_to_nodal_matrix(mesh_element);
             const auto& grid_to_spectral_mortar =
@@ -212,9 +246,21 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                 return compute_matrix(Basis::Legendre, q_parent, n_parent,
                                       Basis::Legendre, q_child, n_child);
               });
+      const static auto cache_chebyshev =
+          make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_c, max_points_c + 1>,
+                             CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_c, max_points_c + 1>>(
+              [compute_matrix](const Quadrature q_parent, const size_t n_parent,
+                               const Quadrature q_child, const size_t n_child) {
+                return compute_matrix(Basis::Chebyshev, q_parent, n_parent,
+                                      Basis::Chebyshev, q_child, n_child);
+              });
       const static auto cache_fourier =
           make_runtime_cache<CacheRange<2_st, max_points_f + 1>,
-                            CacheRange<2_st, max_points_f + 1>>(
+                             CacheRange<2_st, max_points_f + 1>>(
               [compute_matrix](const size_t n_parent, const size_t n_child) {
                 return compute_matrix(Basis::Fourier, Quadrature::Equiangular,
                                       n_parent, Basis::Fourier,
@@ -223,6 +269,10 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
       if (parent_mesh.basis(0) == Basis::Legendre) {
         return cache_legendre(parent_mesh.quadrature(0), parent_mesh.extents(0),
                               child_mesh.quadrature(0), child_mesh.extents(0));
+      } else if (parent_mesh.basis(0) == Basis::Chebyshev) {
+        return cache_chebyshev(parent_mesh.quadrature(0),
+                               parent_mesh.extents(0), child_mesh.quadrature(0),
+                               child_mesh.extents(0));
       } else {
         // Both Fourier and ZernikeB2 get here
         return cache_fourier(parent_mesh.extents(0), child_mesh.extents(0));
@@ -392,10 +442,12 @@ const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
       minimum_number_of_points<Basis::Legendre, Quadrature::Gauss>;
   verify_meshes(parent_mesh, child_mesh, size);
 
-  // For Fourier with SegmentSize::Full, the element-to-mortar projection is
-  // the same spectral truncation/zero-padding as child_to_parent with roles
-  // swapped. Delegate to avoid duplicating the cached computation.
-  if (parent_mesh.basis(0) == Basis::Fourier or
+  // For Chebyshev and Fourier (only SegmentSize::Full is supported), the
+  // element-to-mortar projection is the same spectral truncation/zero-padding
+  // as child_to_parent with roles swapped. Delegate to avoid duplicating the
+  // cached computation.
+  if (parent_mesh.basis(0) == Basis::Chebyshev or
+      parent_mesh.basis(0) == Basis::Fourier or
       parent_mesh.basis(0) == Basis::ZernikeB2) {
     return projection_matrix_child_to_parent(parent_mesh, child_mesh,
                                              SegmentSize::Full);

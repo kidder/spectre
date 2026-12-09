@@ -26,6 +26,7 @@
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/BasisFunctionValue.hpp"
 #include "NumericalAlgorithms/Spectral/CollocationPoints.hpp"
+#include "NumericalAlgorithms/Spectral/CollocationPointsAndWeights.hpp"
 #include "NumericalAlgorithms/Spectral/InterpolationMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/Limits.hpp"
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
@@ -41,6 +42,12 @@
 // Tests the p-projection (SegmentSize::Full in every dimension) used by AMR to
 // transfer data between meshes that share a basis and quadrature but differ in
 // their number of grid points.
+//
+// The p-projection truncates (or zero-pads) the modes of the basis, so it is
+// the L2 projection with the weight function of the basis: w(x) = 1 for
+// Legendre and w(x) = 1 / sqrt(1 - x^2) for Chebyshev. Integrals, inner
+// products and norms in these tests use this weight function in every
+// dimension.
 namespace Spectral {
 namespace {
 // Largest extent drawn for randomly chosen multi-dimensional meshes
@@ -80,24 +87,26 @@ DataVector interpolate(const DataVector& source_data, const Mesh<Dim>& source,
   return apply_matrices(interpolation_matrices, source_data, source.extents());
 }
 
-// The tensor-product basis function prod_d Phi_{k_d}(x_d) on `mesh`
+template <size_t Dim>
+using LogicalCoords = tnsr::I<DataVector, Dim, Frame::ElementLogical>;
+
+// The tensor-product basis function prod_d Phi_{k_d}(x_d) at the points `x`
 template <Basis BasisType, size_t Dim>
-DataVector basis_function(const Mesh<Dim>& mesh, const Index<Dim>& k) {
-  const auto x = logical_coordinates(mesh);
-  DataVector result(mesh.number_of_grid_points(), 1.0);
+DataVector basis_function(const LogicalCoords<Dim>& x, const Index<Dim>& k) {
+  DataVector result(x.begin()->size(), 1.0);
   for (size_t d = 0; d < Dim; ++d) {
     result *= compute_basis_function_value<BasisType>(k[d], x.get(d));
   }
   return result;
 }
 
-// A Gauss mesh on which integrals of products of two functions, each
-// represented on `source` or `target`, are computed exactly. In each dimension
-// both functions are polynomials of degree at most N - 1, with
-// N = max(N_s, N_t), so they are represented exactly on N Gauss points
-// (interpolation to this mesh is exact), and their product of degree
-// 2 N - 2 is integrated exactly by the N-point Gauss quadrature
-// (exact up to degree 2 N - 1).
+// A Gauss mesh on which weighted integrals (see weighted_integration_weights)
+// of products of two functions, each represented on `source` or `target`, are
+// computed exactly. In each dimension both functions are polynomials of degree
+// at most N - 1, with N = max(N_s, N_t), so they are represented exactly on N
+// Gauss points (interpolation to this mesh is exact), and their product of
+// degree 2 N - 2 is integrated exactly by the N-point Gauss quadrature (exact
+// up to degree 2 N - 1).
 template <Basis BasisType, size_t Dim>
 Mesh<Dim> exact_integration_mesh(const Mesh<Dim>& source,
                                  const Mesh<Dim>& target) {
@@ -108,15 +117,81 @@ Mesh<Dim> exact_integration_mesh(const Mesh<Dim>& source,
   return Mesh<Dim>{extents, BasisType, Quadrature::Gauss};
 }
 
-// The monomial prod_d x_d^{a_d} on `mesh`
+// Weights for the integral of a function on `mesh` times the weight function
+// of `BasisType` in every dimension: the tensor product of the weights of the
+// Gauss quadrature of `BasisType`, which include the weight function. `mesh`
+// must be a Gauss mesh of `BasisType`, e.g. from exact_integration_mesh. The
+// weighted integral of `data` is `sum(weights * data)`.
+template <Basis BasisType, size_t Dim>
+DataVector weighted_integration_weights(const Mesh<Dim>& mesh) {
+  DataVector weights(mesh.number_of_grid_points(), 1.0);
+  for (size_t d = 0; d < Dim; ++d) {
+    const DataVector weights_d =
+        compute_collocation_points_and_weights<BasisType, Quadrature::Gauss>(
+            mesh.extents(d))
+            .second;
+    for (IndexIterator<Dim> i(mesh.extents()); i; ++i) {
+      weights[i.collapsed_index()] *= weights_d[(*i)[d]];
+    }
+  }
+  return weights;
+}
+
+// The monomial prod_d x_d^{a_d} at the points `x`
 template <size_t Dim>
-DataVector monomial(const Mesh<Dim>& mesh, const Index<Dim>& powers) {
-  const auto x = logical_coordinates(mesh);
-  DataVector result(mesh.number_of_grid_points(), 1.0);
+DataVector monomial(const LogicalCoords<Dim>& x, const Index<Dim>& powers) {
+  DataVector result(x.begin()->size(), 1.0);
   for (size_t d = 0; d < Dim; ++d) {
     result *= pow(x.get(d), powers[d]);
   }
   return result;
+}
+
+// The values of `function(index)` at `num_points` points for every multi-index
+// in `indices`, one after the other. Spectral::project treats this as data
+// with several components, so all functions are projected at once.
+template <size_t Dim, typename F>
+DataVector stack(const size_t num_points, const Index<Dim>& indices,
+                 const F& function) {
+  DataVector result(num_points * indices.product());
+  size_t offset = 0;
+  for (IndexIterator<Dim> index(indices); index; ++index) {
+    const DataVector values = function(*index);
+    for (size_t i = 0; i < num_points; ++i) {
+      result[offset + i] = values[i];
+    }
+    offset += num_points;
+  }
+  return result;
+}
+
+// Check that the stacked functions `actual` and `expected` (see stack) agree:
+// each value must satisfy |a - e| <= epsilon * (1 + max(|a|, |e|)). Only the
+// worst function is reported, which keeps the output of a failure small.
+template <size_t Dim>
+void check_stacked(const DataVector& actual, const DataVector& expected,
+                   const size_t num_points, const Index<Dim>& indices,
+                   const double epsilon) {
+  REQUIRE(actual.size() == expected.size());
+  REQUIRE(actual.size() == num_points * indices.product());
+  double max_error = 0.0;
+  Index<Dim> worst_index{};
+  size_t offset = 0;
+  for (IndexIterator<Dim> index(indices); index; ++index) {
+    for (size_t i = offset; i < offset + num_points; ++i) {
+      const double error =
+          std::abs(actual[i] - expected[i]) /
+          (1.0 + std::max(std::abs(actual[i]), std::abs(expected[i])));
+      // A NaN error counts as the worst, so the check fails
+      if (std::isnan(error) or error > max_error) {
+        max_error = error;
+        worst_index = *index;
+      }
+    }
+    offset += num_points;
+  }
+  CAPTURE(worst_index);
+  CHECK(max_error <= epsilon);
 }
 
 // Pairs of (source, target) meshes to test. In 1D all pairs of extents are
@@ -203,7 +278,6 @@ void test_monomials_exact(const Quadrature quadrature,
                           const gsl::not_null<Generator*> generator) {
   INFO("Monomials are projected exactly");
   CAPTURE(Dim);
-  const Approx custom_approx = Approx::custom().epsilon(1.e-13).scale(1.0);
   for (const auto& [source, target] :
        mesh_pairs<BasisType, Dim>(quadrature, generator, false)) {
     CAPTURE(source);
@@ -213,13 +287,20 @@ void test_monomials_exact(const Quadrature quadrature,
       gsl::at(num_common_modes, d) =
           std::min(source.extents(d), target.extents(d));
     }
-    for (IndexIterator<Dim> powers(Index<Dim>{num_common_modes}); powers;
-         ++powers) {
-      CAPTURE(*powers);
-      CHECK_ITERABLE_CUSTOM_APPROX(
-          p_project(monomial(source, *powers), source, target),
-          monomial(target, *powers), custom_approx);
-    }
+    // All monomials at once
+    const auto x_source = logical_coordinates(source);
+    const auto x_target = logical_coordinates(target);
+    const Index<Dim> powers{num_common_modes};
+    check_stacked(p_project(stack(source.number_of_grid_points(), powers,
+                                  [&x_source](const Index<Dim>& power) {
+                                    return monomial(x_source, power);
+                                  }),
+                            source, target),
+                  stack(target.number_of_grid_points(), powers,
+                        [&x_target](const Index<Dim>& power) {
+                          return monomial(x_target, power);
+                        }),
+                  target.number_of_grid_points(), powers, 1.e-13);
   }
 }
 
@@ -273,29 +354,31 @@ void test_basis_functions(const Quadrature quadrature,
                           const gsl::not_null<Generator*> generator) {
   INFO("Projection of basis functions");
   CAPTURE(Dim);
-  const Approx custom_approx = Approx::custom().epsilon(1.e-13).scale(1.0);
   for (const auto& [source, target] :
        mesh_pairs<BasisType, Dim>(quadrature, generator, false)) {
     CAPTURE(source);
     CAPTURE(target);
-    for (IndexIterator<Dim> k(source.extents()); k; ++k) {
-      CAPTURE(*k);
-      bool is_truncated = false;
-      for (size_t d = 0; d < Dim; ++d) {
-        is_truncated = is_truncated or (*k)[d] >= target.extents(d);
-      }
-      const DataVector projected_data =
-          p_project(basis_function<BasisType>(source, *k), source, target);
-      if (is_truncated) {
-        CHECK_ITERABLE_CUSTOM_APPROX(
-            projected_data, DataVector(target.number_of_grid_points(), 0.0),
-            custom_approx);
-      } else {
-        CHECK_ITERABLE_CUSTOM_APPROX(projected_data,
-                                     basis_function<BasisType>(target, *k),
-                                     custom_approx);
-      }
-    }
+    // All basis functions of the source mesh at once
+    const auto x_source = logical_coordinates(source);
+    const auto x_target = logical_coordinates(target);
+    const DataVector projected_data =
+        p_project(stack(source.number_of_grid_points(), source.extents(),
+                        [&x_source](const Index<Dim>& k) {
+                          return basis_function<BasisType>(x_source, k);
+                        }),
+                  source, target);
+    const DataVector expected_data =
+        stack(target.number_of_grid_points(), source.extents(),
+              [&target, &x_target](const Index<Dim>& k) {
+                for (size_t d = 0; d < Dim; ++d) {
+                  if (k[d] >= target.extents(d)) {
+                    return DataVector(target.number_of_grid_points(), 0.0);
+                  }
+                }
+                return basis_function<BasisType>(x_target, k);
+              });
+    check_stacked(projected_data, expected_data, target.number_of_grid_points(),
+                  source.extents(), 1.e-13);
   }
 }
 
@@ -321,20 +404,24 @@ void test_prolongation_is_interpolation(
   }
 }
 
-// Projection keeps the integral over the element, whether the target has more
-// or fewer points than the source, because it keeps the lowest (constant)
-// mode. The quadrature of each mesh integrates the polynomial represented by
-// its data exactly, so the integrals agree to roundoff.
+// Projection keeps the weighted integral over the element (the integral for
+// Legendre), whether the target has more or fewer points than the source,
+// because it keeps the lowest (constant) mode.
 //
 // As a control, interpolating to a coarser mesh does not (generically) keep the
-// integral. This only holds if, in some dimension, the target quadrature cannot
-// integrate the source polynomial (degree N_s - 1) exactly: an N_t-point
-// quadrature is exact up to degree 2 N_t - 1 (Gauss) or 2 N_t - 3
-// (GaussLobatto). Otherwise interpolation also keeps the integral.
+// weighted integral. This only holds if, in some dimension, the target
+// quadrature cannot integrate the source polynomial (degree N_s - 1) exactly:
+// an N_t-point quadrature is exact up to degree 2 N_t - 1 (Gauss) or
+// 2 N_t - 3 (GaussLobatto). Otherwise interpolation also keeps the weighted
+// integral.
+//
+// For Chebyshev, projecting to a coarser mesh does not (generically) keep the
+// unweighted integral: it drops the modes T_k with N_t <= k < N_s, and T_k has
+// a nonzero integral for even k.
 template <Basis BasisType, size_t Dim, typename Generator>
 void test_integral_is_conserved(const Quadrature quadrature,
                                 const gsl::not_null<Generator*> generator) {
-  INFO("Integral is conserved");
+  INFO("Weighted integral is conserved");
   CAPTURE(Dim);
   const Approx custom_approx = Approx::custom().epsilon(1.e-13).scale(1.0);
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
@@ -342,11 +429,21 @@ void test_integral_is_conserved(const Quadrature quadrature,
        mesh_pairs<BasisType, Dim>(quadrature, generator, false)) {
     CAPTURE(source);
     CAPTURE(target);
+    const auto integration_mesh =
+        exact_integration_mesh<BasisType>(source, target);
+    // Weighted integral of data on `mesh`, interpolated exactly to the
+    // integration mesh
+    const DataVector weights =
+        weighted_integration_weights<BasisType>(integration_mesh);
+    const auto integral = [&integration_mesh, &weights](const DataVector& data,
+                                                        const Mesh<Dim>& mesh) {
+      return sum(weights * interpolate(data, mesh, integration_mesh));
+    };
     const auto source_data = make_with_random_values<DataVector>(
         generator, make_not_null(&dist), source.number_of_grid_points());
-    const double source_integral = definite_integral(source_data, source);
-    CHECK(definite_integral(p_project(source_data, source, target), target) ==
-          custom_approx(source_integral));
+    const DataVector projected_data = p_project(source_data, source, target);
+    const double source_integral = integral(source_data, source);
+    CHECK(integral(projected_data, target) == custom_approx(source_integral));
     bool target_quadrature_is_inexact = false;
     for (size_t d = 0; d < Dim; ++d) {
       const size_t max_exact_degree = quadrature == Quadrature::Gauss
@@ -357,9 +454,24 @@ void test_integral_is_conserved(const Quadrature quadrature,
     }
     if (target_quadrature_is_inexact) {
       INFO("Interpolation to a coarser mesh does not conserve the integral");
-      CHECK(std::abs(definite_integral(interpolate(source_data, source, target),
-                                       target) -
-                     source_integral) > 1.e-8);
+      CHECK(
+          std::abs(integral(interpolate(source_data, source, target), target) -
+                   source_integral) > 1.e-8);
+    }
+    if constexpr (BasisType == Basis::Chebyshev) {
+      bool drops_even_mode = false;
+      for (size_t d = 0; d < Dim; ++d) {
+        for (size_t k = target.extents(d); k < source.extents(d); ++k) {
+          drops_even_mode = drops_even_mode or k % 2 == 0;
+        }
+      }
+      if (drops_even_mode) {
+        INFO("Chebyshev projection does not conserve the unweighted integral");
+        // The quadrature of each mesh computes the unweighted integral of the
+        // polynomial represented by its data exactly
+        CHECK(std::abs(definite_integral(projected_data, target) -
+                       definite_integral(source_data, source)) > 1.e-8);
+      }
     }
   }
 }
@@ -421,10 +533,10 @@ void test_idempotence(const Quadrature quadrature,
   }
 }
 
-// The defining property of the L2 projection P: the error f - P f is
+// The defining property of the (weighted) L2 projection P: the error f - P f is
 // orthogonal to every function on the target mesh, i.e. to every basis
-// function Phi_k with k_d < N_t,d. The integrals are computed exactly on a
-// finer Gauss mesh. Unlike a check with the quadrature of the source or target
+// function Phi_k with k_d < N_t,d. The weighted integrals are computed exactly
+// on a Gauss mesh. Unlike a check with the quadrature of the source or target
 // mesh, this also holds for GaussLobatto meshes, whose quadrature is not exact
 // for these integrals.
 template <Basis BasisType, size_t Dim, typename Generator>
@@ -446,16 +558,18 @@ void test_galerkin_orthogonality(const Quadrature quadrature,
         interpolate(source_data, source, integration_mesh) -
         interpolate(p_project(source_data, source, target), target,
                     integration_mesh);
+    const DataVector weighted_error =
+        weighted_integration_weights<BasisType>(integration_mesh) * error;
+    const auto x = logical_coordinates(integration_mesh);
     for (IndexIterator<Dim> k(target.extents()); k; ++k) {
       CAPTURE(*k);
-      CHECK(definite_integral(
-                error * basis_function<BasisType>(integration_mesh, *k),
-                integration_mesh) == custom_approx(0.0));
+      CHECK(sum(weighted_error * basis_function<BasisType>(x, *k)) ==
+            custom_approx(0.0));
     }
   }
 }
 
-// Since P is an orthogonal projection, the exact L2 norms satisfy
+// Since P is an orthogonal projection, the exact (weighted) L2 norms satisfy
 // ||f||^2 = ||P f||^2 + ||f - P f||^2, so ||P f|| <= ||f||, with equality
 // when the target mesh has at least as many points as the source in every
 // dimension.
@@ -472,8 +586,10 @@ void test_l2_norm(const Quadrature quadrature,
     CAPTURE(target);
     const auto integration_mesh =
         exact_integration_mesh<BasisType>(source, target);
-    const auto norm_squared = [&integration_mesh](const DataVector& data) {
-      return definite_integral(square(data), integration_mesh);
+    const DataVector weights =
+        weighted_integration_weights<BasisType>(integration_mesh);
+    const auto norm_squared = [&weights](const DataVector& data) {
+      return sum(weights * square(data));
     };
     const auto source_data = make_with_random_values<DataVector>(
         generator, make_not_null(&dist), source.number_of_grid_points());
@@ -535,8 +651,8 @@ void test_massive_restriction(const Quadrature quadrature,
 }
 
 template <Basis BasisType, size_t Dim, typename Generator>
-void test_p_projection(const Quadrature quadrature,
-                       const gsl::not_null<Generator*> generator) {
+void test_p_projection_for_dim(const Quadrature quadrature,
+                               const gsl::not_null<Generator*> generator) {
   test_monomials_exact<BasisType, Dim>(quadrature, generator);
   test_roundtrip<BasisType, Dim>(quadrature, generator);
   test_basis_functions<BasisType, Dim>(quadrature, generator);
@@ -548,19 +664,23 @@ void test_p_projection(const Quadrature quadrature,
   test_l2_norm<BasisType, Dim>(quadrature, generator);
   test_massive_restriction<BasisType, Dim>(quadrature, generator);
 }
+
+template <Basis BasisType, typename Generator>
+void test_p_projection(const gsl::not_null<Generator*> generator) {
+  CAPTURE(BasisType);
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    CAPTURE(quadrature);
+    test_p_projection_for_dim<BasisType, 1>(quadrature, generator);
+    test_p_projection_for_dim<BasisType, 2>(quadrature, generator);
+    test_p_projection_for_dim<BasisType, 3>(quadrature, generator);
+  }
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
                   "[NumericalAlgorithms][Spectral][Unit]") {
   MAKE_GENERATOR(generator);
-  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
-    CAPTURE(quadrature);
-    test_p_projection<Basis::Legendre, 1>(quadrature,
-                                          make_not_null(&generator));
-    test_p_projection<Basis::Legendre, 2>(quadrature,
-                                          make_not_null(&generator));
-    test_p_projection<Basis::Legendre, 3>(quadrature,
-                                          make_not_null(&generator));
-  }
+  test_p_projection<Basis::Legendre>(make_not_null(&generator));
+  test_p_projection<Basis::Chebyshev>(make_not_null(&generator));
 }
 }  // namespace Spectral
