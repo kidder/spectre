@@ -83,15 +83,15 @@ namespace Spectral {
 namespace {
 // In 1D, all pairs of extents up to this value are tested (testing all pairs
 // of extents up to the largest would take too long)
-constexpr size_t max_all_pairs_extent_1d = 12;
+constexpr size_t max_all_pairs_extent_1d = 16;
 // Largest extent drawn for randomly chosen multi-dimensional meshes
-constexpr size_t max_random_extent_2d = 12;
+constexpr size_t max_random_extent_2d = 16;
 constexpr size_t max_random_extent_3d = 8;
-constexpr size_t number_of_random_mesh_pairs = 6;
+constexpr size_t number_of_random_mesh_pairs = 10;
 // Largest l_max of the tested spherical-harmonic meshes (surface and shell)
-constexpr size_t max_tested_l_surface = 10;
+constexpr size_t max_tested_l_surface = 12;
 constexpr size_t max_tested_l_shell = 8;
-constexpr size_t max_tested_radial_extent_shell = 8;
+constexpr size_t max_tested_radial_extent_shell = 10;
 
 struct ScalarVar : db::SimpleTag {
   using type = Scalar<DataVector>;
@@ -1110,11 +1110,11 @@ bool disk_quadrature_is_exact(const Mesh<2>& source, const Mesh<2>& target) {
 }
 
 // All disks with up to this number of radial points are tested in pairs
-constexpr size_t max_all_pairs_radial_extent_disk = 3;
+constexpr size_t max_all_pairs_radial_extent_disk = 4;
 // Largest number of radial points of randomly chosen disks
-constexpr size_t max_random_radial_extent_disk = 7;
-constexpr size_t max_radial_extent_full_cylinder = 4;
-constexpr size_t max_third_extent_full_cylinder = 5;
+constexpr size_t max_random_radial_extent_disk = 8;
+constexpr size_t max_radial_extent_full_cylinder = 5;
+constexpr size_t max_third_extent_full_cylinder = 7;
 
 // 2D ZernikeB2 disk meshes, see bases::disk
 class Disk {
@@ -1859,6 +1859,7 @@ void test_zernike_b2(const gsl::not_null<Generator*> generator) {
 }
 }  // namespace
 
+// [[TimeOut, 10]]
 SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
                   "[NumericalAlgorithms][Spectral][Unit]") {
   MAKE_GENERATOR(generator);
