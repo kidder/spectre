@@ -143,21 +143,54 @@ void project_spherical_harmonics(gsl::not_null<double*> result_data,
                                  size_t num_radial_points, size_t l_max_source,
                                  size_t l_max_target, bool operand_is_massive);
 
+/*!
+ * \brief Change the resolution of data on `num_disks` ZernikeB2 disks, stored
+ * one after the other, from `source_n_r` radial and `source_n_phi` angular
+ * points to `target_n_r` and `target_n_phi` points. \see Spectral::project()
+ * for the higher-level interface to call this.
+ *
+ * Each disk has the radial dimension varying fastest. A disk with \f$N_r\f$
+ * radial points and \f$N_\phi = 2 M + 1\f$ angular points represents the
+ * functions \f$R_n^m(r) \cos(m \phi)\f$ and \f$R_n^m(r) \sin(m \phi)\f$ with
+ * \f$m \leq M\f$ and \f$n = m, m + 2, \ldots \leq 2 N_r - 2\f$, where
+ * \f$R_n^m\f$ are the Zernike radial polynomials. The projection transforms
+ * to these modes with the quadrature of the source disk, keeps the modes the
+ * target disk represents (or zero-pads), and transforms back on the target
+ * disk. This is the L2 projection with the area element of the disk.
+ *
+ * For massive operands (`operand_is_massive == true`) this is instead the
+ * transpose of the projection from the target to the source disk, as for
+ * other bases (see projection_matrix_child_to_parent()).
+ */
+void project_zernike_b2_disks(gsl::not_null<double*> result_data,
+                              const double* source_data, size_t num_disks,
+                              size_t source_n_r, size_t source_n_phi,
+                              size_t target_n_r, size_t target_n_phi,
+                              bool operand_is_massive);
+
 /// @{
 /*!
  * \brief Project volume data from `source_mesh` to `target_mesh`, writing the
  * (resized) result into `*result`.
  *
  * This is the unified entry point for projection regardless of basis. It
- * handles both tensor-product meshes and spherical-shell meshes (Legendre
- * radial dimension plus `SphericalHarmonic` angular dimensions with
- * `m_max == l_max`):
+ * handles tensor-product meshes, spherical-shell meshes (Legendre radial
+ * dimension plus `SphericalHarmonic` angular dimensions with
+ * `m_max == l_max`) and ZernikeB2 disk and full-cylinder meshes:
  * - For tensor-product meshes it delegates to the per-dimension projection
  *   matrices above.
  * - For spherical-shell meshes it projects the radial dimension with the 1D
  *   projection matrix and changes the angular `l_max` with a Spherepack
  *   prolong/restrict. The angular dimensions cannot be h-refined, so their
  *   segment sizes must be `Full`.
+ * - For ZernikeB2 disk meshes (2D) and full-cylinder meshes (3D, a disk times
+ *   a Legendre or Chebyshev dimension) whose radial extent changes, it
+ *   projects each disk with project_zernike_b2_disks() (after projecting the
+ *   third dimension with the 1D projection matrix). The disk dimensions cannot
+ *   be h-refined, so their segment sizes must be `Full`. If only the angular
+ *   extent of the disk changes, the tensor-product projection is used: it
+ *   agrees with project_zernike_b2_disks() for functions represented on the
+ *   disk, and keeps the radial values at each angular mode.
  *
  * `source_sizes` and `target_sizes` carry h-refinement information (which
  * portion of an element the source/target cover); pass `Full` in every

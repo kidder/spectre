@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <map>
 #include <numbers>
+#include <optional>
 #include <random>
 #include <tuple>
 #include <type_traits>
@@ -63,6 +64,9 @@
 // - SphericalSurface: 2D meshes with the SphericalHarmonic basis.
 // - SphericalShell: 3D spherical-shell meshes, a Legendre or Chebyshev radial
 //   dimension and SphericalHarmonic angular dimensions.
+// - Disk: 2D ZernikeB2 disk meshes.
+// - FullCylinder: 3D ZernikeB2 full-cylinder meshes, a disk times a Legendre
+//   or Chebyshev dimension.
 //
 // The p-projection truncates (or zero-pads) the modes of the basis, so it is
 // the L2 projection with the weight function of the basis: w(x) = 1 for
@@ -898,6 +902,451 @@ class SphericalShell {
 };
 
 // ---------------------------------------------------------------------------
+// ZernikeB2 disk meshes
+// ---------------------------------------------------------------------------
+
+// The basis function R_n^m(r) cos(m phi) (s = 0) or R_n^m(r) sin(m phi)
+// (s = 1) on a disk, as (n, m, s), where R_n^m are the Zernike radial
+// polynomials
+using DiskMode = std::array<size_t, 3>;
+
+Mesh<2> disk_mesh(const size_t num_radial_points,
+                  const size_t num_angular_points) {
+  return Mesh<2>{{{num_radial_points, num_angular_points}},
+                 bases::disk,
+                 {{Quadrature::GaussRadauUpper, Quadrature::Equiangular}}};
+}
+
+// The highest radial and angular modes of a disk with N_r radial and
+// N_phi = 2 M + 1 angular points: 2 N_r - 2 and M
+size_t max_radial_mode(const Mesh<2>& disk) { return 2 * disk.extents(0) - 2; }
+size_t max_angular_mode(const Mesh<2>& disk) { return disk.extents(1) / 2; }
+
+// All disk meshes with up to `max_num_radial_points` radial points, with every
+// odd number of angular points 2 M + 1 that is valid (M <= 2 N_r - 2)
+std::vector<Mesh<2>> disk_meshes(const size_t max_num_radial_points) {
+  std::vector<Mesh<2>> result{};
+  for (size_t num_radial_points = 1; num_radial_points <= max_num_radial_points;
+       ++num_radial_points) {
+    for (size_t m = 0; m <= 2 * num_radial_points - 2; ++m) {
+      result.push_back(disk_mesh(num_radial_points, 2 * m + 1));
+    }
+  }
+  return result;
+}
+
+// The modes a disk represents: m <= M and n = m, m + 2, ... <= 2 N_r - 2
+std::vector<DiskMode> disk_modes(const Mesh<2>& disk) {
+  std::vector<DiskMode> result{};
+  for (size_t m = 0; m <= max_angular_mode(disk); ++m) {
+    for (size_t n = m; n <= max_radial_mode(disk); n += 2) {
+      result.push_back({{n, m, 0}});
+      if (m > 0) {
+        result.push_back({{n, m, 1}});
+      }
+    }
+  }
+  return result;
+}
+
+bool disk_represents(const Mesh<2>& disk, const DiskMode& mode) {
+  return mode[0] <= max_radial_mode(disk) and mode[1] <= max_angular_mode(disk);
+}
+
+// Evaluates the basis function of a mode at the collocation points of a
+// disk. The basis functions are computed from the Zernike radial polynomials
+// and trigonometric functions, independently of the matrices the projection
+// uses.
+//
+// This is a named class rather than a lambda because lambdas in templates
+// capture it: a lambda in a non-template function has no linkage, so GCC
+// warns about the capture (-Wsubobject-linkage) when compiling with nvcc.
+class DiskBasisFunctions {
+ public:
+  explicit DiskBasisFunctions(const Mesh<2>& disk)
+      : x_(logical_coordinates(disk)) {}
+
+  DataVector operator()(const DiskMode& mode) const {
+    const DataVector m_phi = static_cast<double>(mode[1]) * get<1>(x_);
+    return DataVector{
+        compute_basis_function_value<Basis::ZernikeB2>(mode[0], mode[1],
+                                                       get<0>(x_)) *
+        (mode[2] == 0 ? DataVector{cos(m_phi)} : DataVector{sin(m_phi)})};
+  }
+
+ private:
+  tnsr::I<DataVector, 2, Frame::ElementLogical> x_;
+};
+
+// A function that evaluates the basis function of a mode at the collocation
+// points of `disk` (see DiskBasisFunctions)
+DiskBasisFunctions disk_basis_functions(const Mesh<2>& disk) {
+  return DiskBasisFunctions{disk};
+}
+
+// The quadrature weights of `disk` for the integral over the disk
+DataVector disk_weights(const Mesh<2>& disk) {
+  const DataVector radial_weights =
+      compute_collocation_points_and_weights<Basis::ZernikeB2,
+                                             Quadrature::GaussRadauUpper>(
+          disk.extents(0))
+          .second;
+  const double angular_weight =
+      2.0 * std::numbers::pi / static_cast<double>(disk.extents(1));
+  DataVector weights(disk.number_of_grid_points());
+  for (size_t j = 0; j < disk.extents(1); ++j) {
+    for (size_t i = 0; i < disk.extents(0); ++i) {
+      weights[i + disk.extents(0) * j] = radial_weights[i] * angular_weight;
+    }
+  }
+  return weights;
+}
+
+// The matrix that interpolates functions represented on `source` (see
+// disk_modes) from its collocation points to those of `target`. It computes
+// the coefficients of the modes with the quadrature of `source` (exact for
+// these functions, since it integrates products of two of them exactly), and
+// evaluates the modes at the target points.
+const Matrix& disk_interpolation_matrix(const Mesh<2>& source,
+                                        const Mesh<2>& target) {
+  static std::map<std::array<size_t, 4>, Matrix> cache{};
+  const std::array<size_t, 4> key{{source.extents(0), source.extents(1),
+                                   target.extents(0), target.extents(1)}};
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    const auto modes = disk_modes(source);
+    const DataVector weights = disk_weights(source);
+    const auto source_basis_functions = disk_basis_functions(source);
+    const auto target_basis_functions = disk_basis_functions(target);
+    Matrix analysis(modes.size(), source.number_of_grid_points());
+    Matrix synthesis(target.number_of_grid_points(), modes.size());
+    for (size_t k = 0; k < modes.size(); ++k) {
+      const DataVector source_values = source_basis_functions(modes[k]);
+      const double norm_squared = sum(weights * square(source_values));
+      for (size_t b = 0; b < source_values.size(); ++b) {
+        analysis(k, b) = weights[b] * source_values[b] / norm_squared;
+      }
+      const DataVector target_values = target_basis_functions(modes[k]);
+      for (size_t a = 0; a < target_values.size(); ++a) {
+        synthesis(a, k) = target_values[a];
+      }
+    }
+    it = cache.emplace(key, Matrix(synthesis * analysis)).first;
+  }
+  return it->second;
+}
+
+// View `data` as a matrix whose columns have fast_matrix.columns() values,
+// and return fast_matrix * data * trans(slow_matrix)
+DataVector apply_fast_and_slow_matrices(const Matrix& fast_matrix,
+                                        const DataVector& data,
+                                        const Matrix& slow_matrix) {
+  Matrix data_matrix(fast_matrix.columns(), slow_matrix.columns());
+  for (size_t j = 0; j < data_matrix.columns(); ++j) {
+    for (size_t i = 0; i < data_matrix.rows(); ++i) {
+      data_matrix(i, j) = data[i + data_matrix.rows() * j];
+    }
+  }
+  const Matrix result_matrix =
+      fast_matrix * data_matrix * blaze::trans(slow_matrix);
+  DataVector result(result_matrix.rows() * result_matrix.columns());
+  for (size_t j = 0; j < result_matrix.columns(); ++j) {
+    for (size_t i = 0; i < result_matrix.rows(); ++i) {
+      result[i + result_matrix.rows() * j] = result_matrix(i, j);
+    }
+  }
+  return result;
+}
+
+// A random linear combination of the modes of `disk` at its collocation
+// points, for each of `num_disks` disks stored one after the other
+template <typename Generator>
+DataVector random_disk_data(const Mesh<2>& disk, const size_t num_disks,
+                            const gsl::not_null<Generator*> generator) {
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const auto modes = disk_modes(disk);
+  const auto basis_functions = disk_basis_functions(disk);
+  const size_t num_points = disk.number_of_grid_points();
+  const auto coefficients = make_with_random_values<DataVector>(
+      generator, make_not_null(&dist), modes.size() * num_disks);
+  DataVector result(num_points * num_disks, 0.0);
+  for (size_t k = 0; k < modes.size(); ++k) {
+    const DataVector values = basis_functions(modes[k]);
+    for (size_t slice = 0; slice < num_disks; ++slice) {
+      for (size_t a = 0; a < num_points; ++a) {
+        result[a + num_points * slice] +=
+            coefficients[k + modes.size() * slice] * values[a];
+      }
+    }
+  }
+  return result;
+}
+
+// A random disk with up to `max_num_radial_points` radial points, with at
+// least as many radial and angular points as `coarsest` if given
+template <typename Generator>
+Mesh<2> random_disk(const size_t max_num_radial_points,
+                    const std::optional<Mesh<2>>& coarsest,
+                    const gsl::not_null<Generator*> generator) {
+  const auto random = [&generator](const size_t min, const size_t max) {
+    return std::uniform_int_distribution<size_t>(min, max)(*generator);
+  };
+  const size_t num_radial_points = random(
+      coarsest.has_value() ? coarsest->extents(0) : 1, max_num_radial_points);
+  const size_t m =
+      random(coarsest.has_value() ? max_angular_mode(*coarsest) : 0,
+             2 * num_radial_points - 2);
+  return disk_mesh(num_radial_points, 2 * m + 1);
+}
+
+// Whether the quadrature of `target` integrates every function represented on
+// `source` exactly. Only the m = 0 modes contribute to the integral: the
+// radial quadrature with N points integrates R_n^0(r) r for n <= 4 N - 4
+// exactly, and the angular quadrature with N_phi points integrates the
+// harmonics up to N_phi - 1 exactly.
+bool disk_quadrature_is_exact(const Mesh<2>& source, const Mesh<2>& target) {
+  return max_radial_mode(source) <= 2 * max_radial_mode(target) and
+         max_angular_mode(source) <= target.extents(1) - 1;
+}
+
+// All disks with up to this number of radial points are tested in pairs
+constexpr size_t max_all_pairs_radial_extent_disk = 3;
+// Largest number of radial points of randomly chosen disks
+constexpr size_t max_random_radial_extent_disk = 7;
+constexpr size_t max_radial_extent_full_cylinder = 4;
+constexpr size_t max_third_extent_full_cylinder = 5;
+
+// 2D ZernikeB2 disk meshes, see bases::disk
+class Disk {
+ public:
+  static constexpr size_t dim = 2;
+  using Mode = DiskMode;
+
+  // All pairs of disks with up to max_all_pairs_radial_extent_disk radial
+  // points, plus random pairs of larger disks
+  template <typename Generator>
+  static std::vector<std::pair<Mesh<2>, Mesh<2>>> mesh_pairs(
+      const gsl::not_null<Generator*> generator,
+      const bool target_at_least_as_fine) {
+    std::vector<std::pair<Mesh<2>, Mesh<2>>> result{};
+    const auto meshes = disk_meshes(max_all_pairs_radial_extent_disk);
+    for (const auto& source : meshes) {
+      for (const auto& target : meshes) {
+        if (not target_at_least_as_fine or
+            is_at_least_as_fine(target, source)) {
+          result.emplace_back(source, target);
+        }
+      }
+    }
+    for (size_t i = 0; i < number_of_random_mesh_pairs; ++i) {
+      const auto source =
+          random_disk(max_random_radial_extent_disk, std::nullopt, generator);
+      result.emplace_back(
+          source,
+          random_disk(max_random_radial_extent_disk,
+                      target_at_least_as_fine ? std::optional<Mesh<2>>{source}
+                                              : std::nullopt,
+                      generator));
+    }
+    return result;
+  }
+
+  // Not every set of values at the grid points is representable on the disk,
+  // so this is a random linear combination of the modes.
+  template <typename Generator>
+  static DataVector random_data(const Mesh<2>& mesh,
+                                const gsl::not_null<Generator*> generator) {
+    return random_disk_data(mesh, 1, generator);
+  }
+
+  static DataVector interpolate(const DataVector& data, const Mesh<2>& source,
+                                const Mesh<2>& target) {
+    return apply_fast_and_slow_matrices(
+        disk_interpolation_matrix(source, target), data, Matrix(1, 1, 1.0));
+  }
+
+  static std::vector<Mode> modes(const Mesh<2>& mesh) {
+    return disk_modes(mesh);
+  }
+
+  static bool represents(const Mesh<2>& mesh, const Mode& mode) {
+    return disk_represents(mesh, mode);
+  }
+
+  static auto basis_functions(const Mesh<2>& mesh) {
+    return disk_basis_functions(mesh);
+  }
+
+  // Integrals over the disk of products of two functions represented on a
+  // disk are computed exactly by its quadrature, and the functions are
+  // represented exactly on the disk with the larger extents
+  static Mesh<2> integration_mesh(const Mesh<2>& source,
+                                  const Mesh<2>& target) {
+    return disk_mesh(std::max(source.extents(0), target.extents(0)),
+                     std::max(source.extents(1), target.extents(1)));
+  }
+
+  static DataVector integration_weights(const Mesh<2>& mesh) {
+    return disk_weights(mesh);
+  }
+
+  static bool quadrature_is_exact(const Mesh<2>& source,
+                                  const Mesh<2>& target) {
+    return disk_quadrature_is_exact(source, target);
+  }
+};
+
+// 3D ZernikeB2 full-cylinder meshes: a disk times a third dimension with the
+// basis `I1Basis` and the given quadrature, see bases::full_cylinder
+template <Basis I1Basis>
+class FullCylinder {
+ public:
+  static constexpr size_t dim = 3;
+  // The basis function (see DiskMode) times Phi_k(z) as (n, m, s, k)
+  using Mode = std::array<size_t, 4>;
+
+  explicit FullCylinder(const Quadrature third_quadrature)
+      : third_quadrature_(third_quadrature) {}
+
+  Mesh<3> mesh(const Mesh<2>& disk, const size_t num_third_points) const {
+    return Mesh<3>{{{disk.extents(0), disk.extents(1), num_third_points}},
+                   bases::full_cylinder<I1Basis>,
+                   {{Quadrature::GaussRadauUpper, Quadrature::Equiangular,
+                     third_quadrature_}}};
+  }
+
+  static Mesh<2> disk(const Mesh<3>& mesh) { return mesh.slice_through(0, 1); }
+
+  // Hand-picked pairs that refine, coarsen or keep the disk and the third
+  // dimension independently, plus random pairs
+  template <typename Generator>
+  std::vector<std::pair<Mesh<3>, Mesh<3>>> mesh_pairs(
+      const gsl::not_null<Generator*> generator,
+      const bool target_at_least_as_fine) const {
+    const size_t min_third = limits::min(I1Basis, third_quadrature_);
+    std::vector<std::pair<Mesh<3>, Mesh<3>>> result{};
+    const auto add = [&](const Mesh<3>& source, const Mesh<3>& target) {
+      if (not target_at_least_as_fine or is_at_least_as_fine(target, source)) {
+        result.emplace_back(source, target);
+      }
+    };
+    // Hand-picked pairs
+    const Mesh<3> source = mesh(disk_mesh(3, 9), 3);
+    for (const auto& target_disk :
+         {disk_mesh(2, 5), disk_mesh(3, 9), disk_mesh(4, 13)}) {
+      for (const size_t target_third : {min_third, 3_st, 5_st}) {
+        add(source, mesh(target_disk, target_third));
+      }
+    }
+    // Random pairs
+    const auto random = [&generator](const size_t min, const size_t max) {
+      return std::uniform_int_distribution<size_t>(min, max)(*generator);
+    };
+    for (size_t i = 0; i < number_of_random_mesh_pairs; ++i) {
+      const Mesh<2> source_disk =
+          random_disk(max_radial_extent_full_cylinder, std::nullopt, generator);
+      const size_t source_third =
+          random(min_third, max_third_extent_full_cylinder);
+      add(mesh(source_disk, source_third),
+          mesh(random_disk(max_radial_extent_full_cylinder,
+                           target_at_least_as_fine
+                               ? std::optional<Mesh<2>>{source_disk}
+                               : std::nullopt,
+                           generator),
+               random(target_at_least_as_fine ? source_third : min_third,
+                      max_third_extent_full_cylinder)));
+    }
+    return result;
+  }
+
+  // At each point of the third dimension a random linear combination of the
+  // modes of the disk (see Disk::random_data)
+  template <typename Generator>
+  static DataVector random_data(const Mesh<3>& mesh,
+                                const gsl::not_null<Generator*> generator) {
+    return random_disk_data(disk(mesh), mesh.extents(2), generator);
+  }
+
+  // Interpolation of the modes of the disk (see Disk) and barycentric
+  // interpolation in the third dimension
+  static DataVector interpolate(const DataVector& data, const Mesh<3>& source,
+                                const Mesh<3>& target) {
+    return apply_fast_and_slow_matrices(
+        disk_interpolation_matrix(disk(source), disk(target)), data,
+        interpolation_matrix(source.slice_through(2),
+                             collocation_points(target.slice_through(2))));
+  }
+
+  static std::vector<Mode> modes(const Mesh<3>& mesh) {
+    std::vector<Mode> result{};
+    for (size_t k = 0; k < mesh.extents(2); ++k) {
+      for (const auto& [n, m, s] : disk_modes(disk(mesh))) {
+        result.push_back({{n, m, s, k}});
+      }
+    }
+    return result;
+  }
+
+  static bool represents(const Mesh<3>& mesh, const Mode& mode) {
+    return disk_represents(disk(mesh), {{mode[0], mode[1], mode[2]}}) and
+           mode[3] < mesh.extents(2);
+  }
+
+  static auto basis_functions(const Mesh<3>& mesh) {
+    return [disk_basis_functions = disk_basis_functions(disk(mesh)),
+            z = collocation_points(mesh.slice_through(2))](const Mode& mode) {
+      const DataVector disk_values =
+          disk_basis_functions({{mode[0], mode[1], mode[2]}});
+      const DataVector z_values =
+          compute_basis_function_value<I1Basis>(mode[3], z);
+      DataVector result(disk_values.size() * z_values.size());
+      for (size_t k = 0; k < z_values.size(); ++k) {
+        for (size_t a = 0; a < disk_values.size(); ++a) {
+          result[a + disk_values.size() * k] = disk_values[a] * z_values[k];
+        }
+      }
+      return result;
+    };
+  }
+
+  // The disk with the larger extents (see Disk) and Gauss quadrature in the
+  // third dimension (see TensorProduct)
+  static Mesh<3> integration_mesh(const Mesh<3>& source,
+                                  const Mesh<3>& target) {
+    return Mesh<3>{{{std::max(source.extents(0), target.extents(0)),
+                     std::max(source.extents(1), target.extents(1)),
+                     std::max(source.extents(2), target.extents(2))}},
+                   bases::full_cylinder<I1Basis>,
+                   {{Quadrature::GaussRadauUpper, Quadrature::Equiangular,
+                     Quadrature::Gauss}}};
+  }
+
+  static DataVector integration_weights(const Mesh<3>& mesh) {
+    const DataVector weights_disk = disk_weights(disk(mesh));
+    const DataVector weights_z =
+        compute_collocation_points_and_weights<I1Basis, Quadrature::Gauss>(
+            mesh.extents(2))
+            .second;
+    DataVector weights(mesh.number_of_grid_points());
+    for (size_t k = 0; k < weights_z.size(); ++k) {
+      for (size_t a = 0; a < weights_disk.size(); ++a) {
+        weights[a + weights_disk.size() * k] = weights_disk[a] * weights_z[k];
+      }
+    }
+    return weights;
+  }
+
+  bool quadrature_is_exact(const Mesh<3>& source, const Mesh<3>& target) const {
+    return disk_quadrature_is_exact(disk(source), disk(target)) and
+           polynomial_quadrature_is_exact(third_quadrature_, target.extents(2),
+                                          source.extents(2) - 1);
+  }
+
+ private:
+  Quadrature third_quadrature_;
+};
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1359,6 +1808,55 @@ void test_spherical_harmonics(const gsl::not_null<Generator*> generator) {
   test_spherical_shells<Basis::Legendre>(generator);
   test_spherical_shells<Basis::Chebyshev>(generator);
 }
+template <Basis I1Basis, typename Generator>
+void test_full_cylinders(const gsl::not_null<Generator*> generator) {
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    CAPTURE(I1Basis);
+    CAPTURE(quadrature);
+    test_family(FullCylinder<I1Basis>{quadrature}, generator);
+  }
+}
+
+template <typename Generator>
+void test_zernike_b2(const gsl::not_null<Generator*> generator) {
+  CAPTURE(Basis::ZernikeB2);
+  // Sanity checks of the reference basis functions and weights, which are
+  // computed independently of the projection code
+  for (size_t num_radial_points = 1;
+       num_radial_points <= max_random_radial_extent_disk;
+       ++num_radial_points) {
+    const Mesh<2> disk =
+        disk_mesh(num_radial_points, 4 * num_radial_points - 3);
+    CAPTURE(disk);
+    const DataVector weights = disk_weights(disk);
+    CHECK(sum(weights) == approx(std::numbers::pi));
+    // The modes are orthogonal with the quadrature, since it integrates their
+    // products exactly
+    const auto modes = disk_modes(disk);
+    const auto basis_functions = disk_basis_functions(disk);
+    Matrix values(disk.number_of_grid_points(), modes.size());
+    Matrix weighted_values(disk.number_of_grid_points(), modes.size());
+    for (size_t k = 0; k < modes.size(); ++k) {
+      const DataVector values_k = basis_functions(modes[k]);
+      for (size_t a = 0; a < values_k.size(); ++a) {
+        values(a, k) = values_k[a];
+        weighted_values(a, k) = weights[a] * values_k[a];
+      }
+    }
+    const Matrix gram = blaze::trans(values) * weighted_values;
+    double max_error = 0.0;
+    for (size_t k = 0; k < modes.size(); ++k) {
+      for (size_t l = 0; l < k; ++l) {
+        max_error = std::max(max_error, std::abs(gram(k, l)) /
+                                            std::sqrt(gram(k, k) * gram(l, l)));
+      }
+    }
+    CHECK(max_error < 1.e-13);
+  }
+  test_family(Disk{}, generator);
+  test_full_cylinders<Basis::Legendre>(generator);
+  test_full_cylinders<Basis::Chebyshev>(generator);
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
@@ -1370,5 +1868,6 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
   test_annulus_and_cylindrical_shell<Basis::Chebyshev>(
       make_not_null(&generator));
   test_spherical_harmonics(make_not_null(&generator));
+  test_zernike_b2(make_not_null(&generator));
 }
 }  // namespace Spectral

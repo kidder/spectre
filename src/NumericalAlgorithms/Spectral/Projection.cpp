@@ -27,6 +27,7 @@
 #include "NumericalAlgorithms/SphericalHarmonics/Spherepack.hpp"
 #include "NumericalAlgorithms/SphericalHarmonics/SpherepackCache.hpp"
 #include "Utilities/Algorithm.hpp"
+#include "Utilities/Blas.hpp"
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
@@ -662,6 +663,116 @@ void project_spherical_harmonics(const gsl::not_null<double*> result_data,
   }
 }
 
+void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
+                              const double* const source_data,
+                              const size_t num_disks, const size_t source_n_r,
+                              const size_t source_n_phi,
+                              const size_t target_n_r,
+                              const size_t target_n_phi,
+                              const bool operand_is_massive) {
+  ASSERT(source_n_phi % 2 == 1 and target_n_phi % 2 == 1,
+         "The number of angular points of a disk must be odd, got "
+             << source_n_phi << " (source) and " << target_n_phi
+             << " (target).");
+  ASSERT(source_n_phi / 2 <= 2 * source_n_r - 2 and
+             target_n_phi / 2 <= 2 * target_n_r - 2,
+         "The highest angular mode of a disk, N_phi / 2, can't exceed the "
+         "highest radial mode, 2 N_r - 2. Got (N_r, N_phi) = ("
+             << source_n_r << ", " << source_n_phi << ") (source) and ("
+             << target_n_r << ", " << target_n_phi << ") (target).");
+  // The matrix that projects the radial dependence of the angular mode m from
+  // `from_n_r` to `to_n_r` radial points: it transforms to the Zernike modes
+  // R_n^m, keeps the modes both disks represent, and transforms back
+  const auto radial_matrix = [](const size_t m, const size_t from_n_r,
+                                const size_t to_n_r) {
+    Matrix result(to_n_r, from_n_r, 0.0);
+    const size_t from_n_max = 2 * from_n_r - 2;
+    const size_t to_n_max = 2 * to_n_r - 2;
+    if (m > from_n_max or m > to_n_max) {
+      return result;
+    }
+    const Matrix& nodal_to_modal =
+        nodal_to_modal_matrix<Basis::ZernikeB2, Quadrature::GaussRadauUpper>(
+            from_n_r, m, from_n_max);
+    const Matrix& modal_to_nodal =
+        modal_to_nodal_matrix<Basis::ZernikeB2, Quadrature::GaussRadauUpper>(
+            to_n_r, m, to_n_max);
+    const size_t num_modes =
+        std::min(nodal_to_modal.rows(), modal_to_nodal.columns());
+    dgemm_('N', 'N', to_n_r, from_n_r, num_modes, 1.0, modal_to_nodal.data(),
+           modal_to_nodal.spacing(), nodal_to_modal.data(),
+           nodal_to_modal.spacing(), 0.0, result.data(), result.spacing());
+    return result;
+  };
+  // Each disk u (N_r x N_phi, column-major) is projected as
+  // u_target = sum_j R_{m(j)} (u_source A)_j B_j, where j runs over the
+  // angular (Fourier) modes 1, cos(phi), sin(phi), cos(2 phi), ... that both
+  // disks represent, (.)_j is column j and B_j is row j. For non-massive
+  // operands A is the transpose of the Fourier nodal-to-modal matrix of the
+  // source, R_m the radial matrix from the source to the target and B the
+  // transpose of the Fourier modal-to-nodal matrix of the target. For massive
+  // operands we transpose the projection from the target to the source.
+  const size_t num_angular_modes = std::min(source_n_phi, target_n_phi);
+  const Matrix& source_nodal_to_modal =
+      nodal_to_modal_matrix<Basis::Fourier, Quadrature::Equiangular>(
+          source_n_phi);
+  const Matrix& source_modal_to_nodal =
+      modal_to_nodal_matrix<Basis::Fourier, Quadrature::Equiangular>(
+          source_n_phi);
+  const Matrix& target_nodal_to_modal =
+      nodal_to_modal_matrix<Basis::Fourier, Quadrature::Equiangular>(
+          target_n_phi);
+  const Matrix& target_modal_to_nodal =
+      modal_to_nodal_matrix<Basis::Fourier, Quadrature::Equiangular>(
+          target_n_phi);
+  const Matrix angular_analysis =
+      operand_is_massive ? source_modal_to_nodal
+                         : Matrix(blaze::trans(source_nodal_to_modal));
+  const Matrix angular_synthesis =
+      operand_is_massive ? target_nodal_to_modal
+                         : Matrix(blaze::trans(target_modal_to_nodal));
+  std::vector<Matrix> radial_matrices{};
+  for (size_t m = 0; m <= num_angular_modes / 2; ++m) {
+    radial_matrices.push_back(
+        operand_is_massive
+            ? Matrix(blaze::trans(radial_matrix(m, target_n_r, source_n_r)))
+            : radial_matrix(m, source_n_r, target_n_r));
+  }
+  DataVector source_modes(source_n_r * num_angular_modes);
+  DataVector target_modes(target_n_r * num_angular_modes);
+  for (size_t disk = 0; disk < num_disks; ++disk) {
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    const double* const source_disk =
+        source_data + disk * source_n_r * source_n_phi;
+    double* const target_disk =
+        result_data.get() + disk * target_n_r * target_n_phi;
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    dgemm_('N', 'N', source_n_r, num_angular_modes, source_n_phi, 1.0,
+           source_disk, source_n_r, angular_analysis.data(),
+           angular_analysis.spacing(), 0.0, source_modes.data(), source_n_r);
+    for (size_t j = 0; j < num_angular_modes; ++j) {
+      const Matrix& radial = radial_matrices[(j + 1) / 2];
+      dgemv_('N', target_n_r, source_n_r, 1.0, radial.data(), radial.spacing(),
+             &source_modes[j * source_n_r], 1, 0.0,
+             &target_modes[j * target_n_r], 1);
+    }
+    dgemm_('N', 'N', target_n_r, target_n_phi, num_angular_modes, 1.0,
+           target_modes.data(), target_n_r, angular_synthesis.data(),
+           angular_synthesis.spacing(), 0.0, target_disk, target_n_r);
+  }
+}
+
+namespace {
+// Whether `mesh` is a ZernikeB2 disk (in its first two dimensions)
+template <size_t Dim>
+bool is_zernike_b2_disk(const Mesh<Dim>& mesh) {
+  return mesh.basis(0) == Basis::ZernikeB2 and
+         mesh.quadrature(0) == Quadrature::GaussRadauUpper and
+         mesh.basis(1) == Basis::ZernikeB2 and
+         mesh.quadrature(1) == Quadrature::Equiangular;
+}
+}  // namespace
+
 template <typename VectorType, size_t Dim>
 void project(const gsl::not_null<VectorType*> result, const VectorType& source,
              const Mesh<Dim>& source_mesh, const Mesh<Dim>& target_mesh,
@@ -744,7 +855,58 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
       return;
     }
   }
-  // Fall back to tensor-product projection for non-spherical meshes
+  // Handle ZernikeB2 disks and full cylinders whose radial extent changes. The
+  // tensor-product projection handles changes of the other extents.
+  if constexpr (Dim == 2 or Dim == 3) {
+    if (is_zernike_b2_disk(source_mesh) and
+        source_mesh.extents(0) != target_mesh.extents(0)) {
+      ASSERT(is_zernike_b2_disk(target_mesh),
+             "Both source and target meshes must be ZernikeB2 disk or "
+             "full-cylinder meshes, got source "
+                 << source_mesh << " and target " << target_mesh);
+      ASSERT(source_sizes[0] == SegmentSize::Full and
+                 source_sizes[1] == SegmentSize::Full and
+                 target_sizes[0] == SegmentSize::Full and
+                 target_sizes[1] == SegmentSize::Full,
+             "ZernikeB2 disks don't support h-refinement, so the segment "
+             "sizes of the disk dimensions must be Full.");
+      if constexpr (std::is_same_v<VectorType, DataVector>) {
+        // In 3D, project the third dimension first (unless its mesh and
+        // segment size don't change), then each disk
+        const DataVector projected_source = [&]() -> DataVector {
+          if constexpr (Dim == 3) {
+            static const Matrix identity{};
+            const Matrix& third_dim_matrix = projection_matrices<1>(
+                source_mesh.slice_through(2), target_mesh.slice_through(2),
+                {{source_sizes[2]}}, {{target_sizes[2]}},
+                operand_is_massive)[0];
+            if (third_dim_matrix != identity) {
+              return apply_matrices(
+                  std::array{std::cref(identity), std::cref(identity),
+                             std::cref(third_dim_matrix)},
+                  source, source_mesh.extents());
+            }
+          }
+          return {};
+        }();
+        const DataVector& disk_source =
+            projected_source.size() == 0 ? source : projected_source;
+        const size_t num_disks = disk_source.size() / (source_mesh.extents(0) *
+                                                       source_mesh.extents(1));
+        project_zernike_b2_disks(
+            make_not_null(result->data()), disk_source.data(), num_disks,
+            source_mesh.extents(0), source_mesh.extents(1),
+            target_mesh.extents(0), target_mesh.extents(1), operand_is_massive);
+        return;
+      } else {
+        ERROR(
+            "Changing the radial extent of a ZernikeB2 disk is only supported "
+            "for real data. Got source mesh "
+            << source_mesh << " and target mesh " << target_mesh);
+      }
+    }
+  }
+  // Fall back to tensor-product projection
   apply_matrices(result,
                  projection_matrices(source_mesh, target_mesh, source_sizes,
                                      target_sizes, operand_is_massive),
