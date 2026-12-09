@@ -43,9 +43,6 @@
 // their number of grid points.
 namespace Spectral {
 namespace {
-// The projection matrix caches don't include meshes with fewer than 2 points,
-// so this is the smallest extent tested even where the quadrature allows 1.
-constexpr size_t min_tested_extent = 2;
 // Largest extent drawn for randomly chosen multi-dimensional meshes
 constexpr size_t max_random_extent_2d = 12;
 constexpr size_t max_random_extent_3d = 8;
@@ -125,26 +122,29 @@ DataVector monomial(const Mesh<Dim>& mesh, const Index<Dim>& powers) {
 // Pairs of (source, target) meshes to test. In 1D all pairs of extents are
 // tested. In higher dimensions some random pairs are tested, plus hand-picked
 // pairs: one that refines the first dimension and coarsens the last (and keeps
-// the middle one in 3D) and its reverse, one that keeps every dimension, and
-// one that coarsens every dimension beyond what the target quadrature
-// integrates exactly (see test_integral_is_conserved). If
-// `target_at_least_as_fine` is true, only pairs where the target has at least
-// as many points as the source in every dimension are returned, and the
-// hand-picked pairs refine or keep every dimension.
+// the middle one in 3D) and its reverse, one that keeps every dimension, one
+// that coarsens every dimension beyond what the target quadrature integrates
+// exactly (see test_integral_is_conserved), and ones that refine from and
+// coarsen to the smallest allowed mesh. Extents range from the smallest number
+// of points the quadrature allows (1 for Gauss, 2 for GaussLobatto) to the
+// largest. If `target_at_least_as_fine` is true, only pairs where the target
+// has at least as many points as the source in every dimension are returned,
+// and the hand-picked pairs refine or keep every dimension.
 template <Basis BasisType, size_t Dim, typename Generator>
 std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> mesh_pairs(
     const Quadrature quadrature, const gsl::not_null<Generator*> generator,
     const bool target_at_least_as_fine) {
+  const size_t min_extent = limits::min(BasisType, quadrature);
   const size_t max_extent = limits::max(BasisType, quadrature);
   const auto make_mesh = [&quadrature](const std::array<size_t, Dim>& extents) {
     return Mesh<Dim>{extents, BasisType, quadrature};
   };
   std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> result{};
   if constexpr (Dim == 1) {
-    for (size_t source_extent = min_tested_extent; source_extent <= max_extent;
+    for (size_t source_extent = min_extent; source_extent <= max_extent;
          ++source_extent) {
       for (size_t target_extent = target_at_least_as_fine ? source_extent
-                                                          : min_tested_extent;
+                                                          : min_extent;
            target_extent <= max_extent; ++target_extent) {
         result.emplace_back(make_mesh({{source_extent}}),
                             make_mesh({{target_extent}}));
@@ -169,10 +169,17 @@ std::vector<std::pair<Mesh<Dim>, Mesh<Dim>>> mesh_pairs(
       result.emplace_back(make_mesh(make_array<Dim>(size_t{7})),
                           make_mesh(make_array<Dim>(size_t{3})));
     }
+    // Refining from and coarsening to the smallest allowed mesh
+    result.emplace_back(make_mesh(make_array<Dim>(min_extent)),
+                        make_mesh(make_array<Dim>(min_extent + 1)));
+    if (not target_at_least_as_fine) {
+      result.emplace_back(make_mesh(make_array<Dim>(min_extent + 1)),
+                          make_mesh(make_array<Dim>(min_extent)));
+    }
     // Random pairs
     const size_t max_random_extent = std::min(
         max_extent, Dim == 2 ? max_random_extent_2d : max_random_extent_3d);
-    std::uniform_int_distribution<size_t> extent_dist(min_tested_extent,
+    std::uniform_int_distribution<size_t> extent_dist(min_extent,
                                                       max_random_extent);
     for (size_t i = 0; i < number_of_random_mesh_pairs; ++i) {
       for (size_t d = 0; d < Dim; ++d) {

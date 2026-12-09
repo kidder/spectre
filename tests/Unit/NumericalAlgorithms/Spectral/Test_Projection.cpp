@@ -23,6 +23,7 @@
 #include "NumericalAlgorithms/Spectral/BasisFunctionValue.hpp"
 #include "NumericalAlgorithms/Spectral/CollocationPoints.hpp"
 #include "NumericalAlgorithms/Spectral/InterpolationMatrix.hpp"
+#include "NumericalAlgorithms/Spectral/Limits.hpp"
 #include "NumericalAlgorithms/Spectral/MaximumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Projection.hpp"
@@ -295,7 +296,8 @@ void check_mortar_to_element_projection(const Spectral::SegmentSize mortar_size,
 void test_h_mortar_to_element() {
   INFO("h - mortar to element");
   for (const auto& quadrature_dest : quadratures) {
-    for (size_t num_points_dest = 2;
+    for (size_t num_points_dest =
+             Spectral::limits::min(Spectral::Basis::Legendre, quadrature_dest);
          // We need one extra point to do the quadrature later.
          num_points_dest <=
          Spectral::maximum_number_of_points<
@@ -306,7 +308,8 @@ void test_h_mortar_to_element() {
                               quadrature_dest);
       CAPTURE(mesh_dest);
       for (const auto& quadrature_source : quadratures) {
-        for (size_t num_points_source = 2;
+        for (size_t num_points_source = Spectral::limits::min(
+                 Spectral::Basis::Legendre, quadrature_source);
              num_points_source <= Spectral::maximum_number_of_points<
                                       Spectral::Basis::Legendre,
                                       Spectral::Quadrature::GaussLobatto> -
@@ -330,7 +333,8 @@ void test_h_mortar_to_element() {
 void test_h_element_to_mortar() {
   INFO("h - element to mortar");
   for (const auto& quadrature_dest : quadratures) {
-    for (size_t num_points_dest = 2;
+    for (size_t num_points_dest =
+             Spectral::limits::min(Spectral::Basis::Legendre, quadrature_dest);
          num_points_dest <=
          Spectral::maximum_number_of_points<Spectral::Basis::Legendre,
                                             Spectral::Quadrature::GaussLobatto>;
@@ -340,8 +344,9 @@ void test_h_element_to_mortar() {
       CAPTURE(mesh_dest);
       const auto& points_dest = Spectral::collocation_points(mesh_dest);
       for (const auto& quadrature_source : quadratures) {
-        for (size_t num_points_source = 2; num_points_source <= num_points_dest;
-             ++num_points_source) {
+        for (size_t num_points_source = Spectral::limits::min(
+                 Spectral::Basis::Legendre, quadrature_source);
+             num_points_source <= num_points_dest; ++num_points_source) {
           const Mesh<1> mesh_source(
               num_points_source, Spectral::Basis::Legendre, quadrature_source);
           CAPTURE(mesh_source);
@@ -1182,7 +1187,7 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.Projection",
        maximum_number_of_points<Spectral::Basis::Legendre,
                                 Spectral::Quadrature::GaussLobatto>;
        ++child_num_points) {
-    for (size_t parent_num_points = 3; parent_num_points < child_num_points;
+    for (size_t parent_num_points = 1; parent_num_points < child_num_points;
          ++parent_num_points) {
       test_massive_restriction(parent_num_points, child_num_points);
     }

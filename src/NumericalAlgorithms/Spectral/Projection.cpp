@@ -21,6 +21,7 @@
 #include "NumericalAlgorithms/Spectral/InterpolationMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/MaximumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/MinimumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/ModalToNodalMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/NodalToModalMatrix.hpp"
 #include "NumericalAlgorithms/SphericalHarmonics/Spherepack.hpp"
@@ -106,6 +107,10 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                                                 const bool operand_is_massive) {
   constexpr size_t max_points_l =
       maximum_number_of_points<Basis::Legendre, Quadrature::GaussLobatto>;
+  // Legendre-Gauss meshes may have a single point (Legendre-Gauss-Lobatto
+  // meshes have at least two, so those entries are never requested)
+  constexpr size_t min_points_l =
+      minimum_number_of_points<Basis::Legendre, Quadrature::Gauss>;
   constexpr size_t max_points_f =
       maximum_number_of_points<Basis::Fourier, Quadrature::Equiangular>;
   verify_meshes(parent_mesh, child_mesh, size);
@@ -130,10 +135,10 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
     const static auto cache_legendre = make_runtime_cache<
         CacheEnumeration<Quadrature, Quadrature::Gauss,
                          Quadrature::GaussLobatto>,
-        CacheRange<2_st, max_points_l + 1>,
+        CacheRange<min_points_l, max_points_l + 1>,
         CacheEnumeration<Quadrature, Quadrature::Gauss,
                          Quadrature::GaussLobatto>,
-        CacheRange<2_st, max_points_l + 1>,
+        CacheRange<min_points_l, max_points_l + 1>,
         CacheEnumeration<SegmentSize, SegmentSize::Full, SegmentSize::UpperHalf,
                          SegmentSize::LowerHalf>>(
         [compute_matrix](const Quadrature q_parent, const size_t n_parent,
@@ -197,11 +202,11 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
           };
       const static auto cache_legendre =
           make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>,
-                            CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>>(
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>,
+                             CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>>(
               [compute_matrix](const Quadrature q_parent, const size_t n_parent,
                                const Quadrature q_child, const size_t n_child) {
                 return compute_matrix(Basis::Legendre, q_parent, n_parent,
@@ -228,10 +233,10 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
       const static auto cache = make_runtime_cache<
           CacheEnumeration<Quadrature, Quadrature::Gauss,
                            Quadrature::GaussLobatto>,
-          CacheRange<2_st, max_points_l + 1>,
+          CacheRange<min_points_l, max_points_l + 1>,
           CacheEnumeration<Quadrature, Quadrature::Gauss,
                            Quadrature::GaussLobatto>,
-          CacheRange<2_st, max_points_l + 1>>(
+          CacheRange<min_points_l, max_points_l + 1>>(
           [](const Quadrature quadrature_element, const size_t extents_element,
              const Quadrature quadrature_mortar, const size_t extents_mortar) {
             const Mesh<1> mesh_element(extents_element, Basis::Legendre,
@@ -307,11 +312,11 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
     case SegmentSize::LowerHalf: {
       const static auto cache =
           make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>,
-                            CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>>(
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>,
+                             CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>>(
               [](const Quadrature quadrature_element,
                  const size_t extents_element,
                  const Quadrature quadrature_mortar,
@@ -381,6 +386,10 @@ const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
                                                 const SegmentSize size) {
   constexpr size_t max_points_l =
       maximum_number_of_points<Basis::Legendre, Quadrature::GaussLobatto>;
+  // Legendre-Gauss meshes may have a single point (Legendre-Gauss-Lobatto
+  // meshes have at least two, so those entries are never requested)
+  constexpr size_t min_points_l =
+      minimum_number_of_points<Basis::Legendre, Quadrature::Gauss>;
   verify_meshes(parent_mesh, child_mesh, size);
 
   // For Fourier with SegmentSize::Full, the element-to-mortar projection is
@@ -419,11 +428,11 @@ const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
     case SegmentSize::Full: {
       const static auto cache =
           make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>,
-                            CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>>(
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>,
+                             CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>>(
               make_interpolators([](const DataVector& x) { return x; }));
       return cache(child_mesh.quadrature(0), child_mesh.extents(0),
                    parent_mesh.quadrature(0), parent_mesh.extents(0));
@@ -432,11 +441,11 @@ const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
     case SegmentSize::UpperHalf: {
       const static auto cache =
           make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>,
-                            CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>>(
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>,
+                             CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>>(
               make_interpolators([](const DataVector& x) {
                 return DataVector(0.5 * (x + 1.));
               }));
@@ -447,11 +456,11 @@ const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
     case SegmentSize::LowerHalf: {
       const static auto cache =
           make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>,
-                            CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                             Quadrature::GaussLobatto>,
-                            CacheRange<2_st, max_points_l + 1>>(
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>,
+                             CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>>(
               make_interpolators([](const DataVector& x) {
                 return DataVector(0.5 * (x - 1.));
               }));
