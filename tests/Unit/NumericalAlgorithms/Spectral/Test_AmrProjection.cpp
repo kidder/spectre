@@ -3048,6 +3048,40 @@ DataVector values_on_slice(const DataVector& data, const Mesh<Dim>& mesh,
   return result;
 }
 
+// The projection of `parent_data` to the child `child` of `parent`, which
+// covers the part `size` of the parent in the dimension `split_dim`
+template <size_t Dim>
+DataVector split_to_child(const DataVector& parent_data,
+                          const Mesh<Dim>& parent, const Mesh<Dim>& child,
+                          const size_t split_dim, const SegmentSize size,
+                          const Parity parity) {
+  auto sizes = make_array<Dim>(SegmentSize::Full);
+  gsl::at(sizes, split_dim) = size;
+  return Spectral::project(parent_data, parent, child,
+                           make_array<Dim>(SegmentSize::Full), sizes, false,
+                           parity);
+}
+
+// Joins the children of `parent` in the dimension `split_dim`: the sum of the
+// projections of the data on each child to the parent
+template <size_t Dim>
+DataVector join_children(const DataVector& lower_data,
+                         const DataVector& upper_data,
+                         const Mesh<Dim>& lower_child,
+                         const Mesh<Dim>& upper_child, const Mesh<Dim>& parent,
+                         const size_t split_dim, const Parity parity) {
+  auto sizes = make_array<Dim>(SegmentSize::Full);
+  gsl::at(sizes, split_dim) = SegmentSize::LowerHalf;
+  DataVector result =
+      Spectral::project(lower_data, lower_child, parent, sizes,
+                        make_array<Dim>(SegmentSize::Full), false, parity);
+  gsl::at(sizes, split_dim) = SegmentSize::UpperHalf;
+  result +=
+      Spectral::project(upper_data, upper_child, parent, sizes,
+                        make_array<Dim>(SegmentSize::Full), false, parity);
+  return result;
+}
+
 // Checks of a split:
 // - Splitting projects the function of the parent exactly to each child: the
 //   projection is the function at the points of the child.
@@ -3055,6 +3089,9 @@ DataVector values_on_slice(const DataVector& data, const Mesh<Dim>& mesh,
 //   them, if both children have points on it.
 // - The integral over the parent is the sum of the integrals over the
 //   children.
+// - If the split dimension is Legendre, joining the children (with as many
+//   points as the parent, or one more, in the split dimension) recovers the
+//   parent. (Joins of other bases aren't supported.)
 template <size_t Dim>
 void check_split_case(const SplitCase<Dim>& split_case) {
   const auto& [parent, split_dim, lower_child, upper_child, parity, function,
@@ -3106,6 +3143,22 @@ void check_split_case(const SplitCase<Dim>& split_case) {
     CHECK(integral(lower_data, lower_child, SegmentSize::LowerHalf) +
               integral(upper_data, upper_child, SegmentSize::UpperHalf) ==
           approx(parent_integral).epsilon(1.e-12).scale(1.0));
+  }
+  if (parent.basis(split_dim) == Basis::Legendre) {
+    INFO("Joining the children recovers the parent");
+    for (const size_t extra_points : {0_st, 1_st}) {
+      CAPTURE(extra_points);
+      auto child_extents = parent.extents().indices();
+      gsl::at(child_extents, split_dim) += extra_points;
+      const Mesh<Dim> child{child_extents, parent.basis(), parent.quadrature()};
+      check_data(
+          join_children(split_to_child(parent_data, parent, child, split_dim,
+                                       SegmentSize::LowerHalf, parity),
+                        split_to_child(parent_data, parent, child, split_dim,
+                                       SegmentSize::UpperHalf, parity),
+                        child, child, parent, split_dim, parity),
+          parent_data, 1.e-12);
+    }
   }
 }
 
@@ -3543,6 +3596,72 @@ void test_split_cases(const gsl::not_null<Generator*> generator) {
   }
 }
 
+// Joining Legendre children with any extents (fewer, as many, or more points
+// than the parent) is the L2 projection of the piecewise data on the children
+// to the parent: the error is orthogonal to the Legendre polynomials P_k with
+// k < N of the parent. (With k = 0, the join conserves the integral.)
+template <typename Generator>
+void test_join_is_l2_projection(const gsl::not_null<Generator*> generator) {
+  INFO("Joining Legendre children is the L2 projection");
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    const size_t min_extent = quadrature == Quadrature::Gauss ? 1 : 2;
+    for (size_t parent_extent = min_extent; parent_extent <= 6;
+         ++parent_extent) {
+      const Mesh<1> parent{parent_extent, Basis::Legendre, quadrature};
+      for (const size_t lower_extent :
+           {std::max(parent_extent - 1, min_extent), parent_extent + 2}) {
+        for (const size_t upper_extent :
+             {parent_extent, std::max(parent_extent - 1, min_extent)}) {
+          const Mesh<1> lower_child{lower_extent, Basis::Legendre, quadrature};
+          const Mesh<1> upper_child{upper_extent, Basis::Legendre, quadrature};
+          CAPTURE(parent);
+          CAPTURE(lower_child);
+          CAPTURE(upper_child);
+          const std::array children_data{
+              make_with_random_values<DataVector>(
+                  generator, make_not_null(&dist), DataVector(lower_extent)),
+              make_with_random_values<DataVector>(
+                  generator, make_not_null(&dist), DataVector(upper_extent))};
+          const DataVector parent_data =
+              join_children(children_data[0], children_data[1], lower_child,
+                            upper_child, parent, 0, Parity::Uninitialized);
+          // The inner products over each child with a Gauss quadrature
+          // that is exact for them
+          const size_t num_quadrature_points =
+              parent_extent + std::max(lower_extent, upper_extent);
+          const auto [x, weights] = compute_collocation_points_and_weights<
+              Basis::Legendre, Quadrature::Gauss>(num_quadrature_points);
+          std::vector<double> inner_products(parent_extent, 0.0);
+          double scale = 0.0;
+          for (const auto& [child, data, offset] :
+               {std::tuple{lower_child, children_data[0], -1.0},
+                std::tuple{upper_child, children_data[1], 1.0}}) {
+            // The points x of the child are at 0.5 (x +- 1) in the parent
+            const DataVector x_parent = 0.5 * (x + offset);
+            const DataVector error =
+                matrix_times_vector(interpolation_matrix(child, x), data) -
+                matrix_times_vector(interpolation_matrix(parent, x_parent),
+                                    parent_data);
+            scale = std::max(scale, max(abs(data)));
+            for (size_t k = 0; k < parent_extent; ++k) {
+              // dx = dx_child / 2
+              inner_products[k] +=
+                  0.5 * sum(weights * error *
+                            compute_basis_function_value<Basis::Legendre>(
+                                k, x_parent));
+            }
+          }
+          for (size_t k = 0; k < parent_extent; ++k) {
+            CAPTURE(k);
+            CHECK(std::abs(inner_products[k]) <= 1.e-13 * (1.0 + scale));
+          }
+        }
+      }
+    }
+  }
+}
+
 // If the upper child of a parent with a Zernike radial dimension has fewer
 // than 2 N - 1 radial points, the projection isn't exact, but is the
 // (unweighted) L2 projection in the radial dimension: at each angular point,
@@ -3771,5 +3890,6 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection.Split",
   test_split_cases(make_not_null(&generator));
   test_split_to_coarse_upper_child(make_not_null(&generator));
   test_split_variables(make_not_null(&generator));
+  test_join_is_l2_projection(make_not_null(&generator));
 }
 }  // namespace Spectral
