@@ -51,13 +51,15 @@ bool needs_projection(const Mesh<Dim>& mesh1, const Mesh<Dim>& mesh2,
  * `projection_matrix_parent_to_child` as a "prolongation operator".
  *
  * \par Chebyshev basis
- * Meshes with the Chebyshev basis support only p-refinement (`size` must be
- * `Full`). The projection truncates (or zero-pads) the Chebyshev modes, which
- * is the L2 projection with the Chebyshev weight function
- * \f$1/\sqrt{1-x^2}\f$. Unlike the (unweighted) L2 projection used for the
- * Legendre basis, it therefore does not conserve the integral
- * \f$\int f(x) \mathrm{d}x\f$ when restricting to fewer points, but the
- * weighted integral \f$\int f(x) / \sqrt{1-x^2} \mathrm{d}x\f$.
+ * Without h-refinement (`size` is `Full`) the projection truncates (or
+ * zero-pads) the Chebyshev modes, which is the L2 projection with the
+ * Chebyshev weight function \f$1/\sqrt{1-x^2}\f$. Unlike the (unweighted) L2
+ * projection used for the Legendre basis, it therefore does not conserve the
+ * integral \f$\int f(x) \mathrm{d}x\f$ when restricting to fewer points, but
+ * the weighted integral \f$\int f(x) / \sqrt{1-x^2} \mathrm{d}x\f$. With
+ * h-refinement, only the projection from a parent to a child (with at least
+ * as many points) is supported: it interpolates, as for the Legendre basis.
+ * The projection from a child to its parent is an `ERROR`.
  *
  * \par Massive quantities
  * If the quantity that should be projected is not a function over the
@@ -222,9 +224,7 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  *   third dimension with the 1D projection matrix). If only the angular
  *   extent of the disk changes, the tensor-product projection is used: it
  *   agrees with project_zernike_b2_disks() for functions represented on the
- *   disk, and keeps the radial values at each angular mode. Both meshes must
- *   be disks, and the disk dimensions cannot be h-refined, so their segment
- *   sizes must be `Full`.
+ *   disk, and keeps the radial values at each angular mode.
  * - For ZernikeB3 full-sphere (ball) meshes it uses project_zernike_b3_balls().
  * - For meshes whose first dimension is ZernikeB1 (bases::cartoon_sphere_inner
  *   and bases::cartoon_cylinder_inner, and the 2D face and mortar meshes of
@@ -235,11 +235,32 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  *   matrices. If the ZernikeB1 extent changes, the data's `parity` must be
  *   `Even` or `Odd`, so all components of `source` must have the same parity.
  *   The `Variables` overload determines the parity of each component from its
- *   tensor indices (see compute_parity_list()). The ZernikeB1 dimension cannot
- *   be h-refined, so its segment sizes must be `Full`.
+ *   tensor indices (see compute_parity_list()).
  *
- * Unsupported h-refinement of a ZernikeB1, ZernikeB2 or ZernikeB3 radial
- * dimension is an `ERROR` (not only an `ASSERT`), because it would otherwise
+ * \par h-refinement of Zernike radial dimensions
+ * The radial dimension of a ZernikeB1, ZernikeB2 or ZernikeB3 mesh (a parent,
+ * with `Full` segment sizes) can be projected to the two children it is split
+ * into (see amr::projectors::child_mesh):
+ * - The lower child (target size `LowerHalf` in the radial dimension) covers
+ *   \f$r \in [0, 1/2]\f$ and has the same mesh as the parent, with at least
+ *   as many radial points. It represents the functions of the parent, the
+ *   Zernike modes \f$R_n^m(r)\f$ times the angular functions, exactly, since
+ *   \f$R_n^m(r/2)\f$ is a combination of the \f$R_{n'}^m(r)\f$ with
+ *   \f$n' \leq n\f$, so the projection evaluates them at its points.
+ * - The upper child (target size `UpperHalf`) covers \f$r \in [1/2, 1]\f$
+ *   and has a Legendre radial dimension: it is an annulus (Legendre times
+ *   Fourier), a cylindrical shell, or a spherical shell, or, for a ZernikeB1
+ *   dimension, a Legendre dimension. The projection is the (unweighted) L2
+ *   projection of each radial mode to the Legendre polynomials, which is exact
+ *   if the upper child has at least \f$2 N - 1\f$ radial points, where
+ *   \f$N\f$ is the radial extent of the parent.
+ *
+ * The angular dimensions, and for a full cylinder the third dimension, are
+ * projected as for p-refinement (the third dimension may also be split). As
+ * for p-refinement, a ZernikeB1 dimension needs the `parity` of the data.
+ * Massive operands, and the projections from the children to their parent
+ * (joins), are not supported. Unsupported projections of a Zernike radial
+ * dimension are `ERROR`s (not only `ASSERT`s), because they would otherwise
  * silently give wrong values.
  *
  * `source_sizes` and `target_sizes` carry h-refinement information (which

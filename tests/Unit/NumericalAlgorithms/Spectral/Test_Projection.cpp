@@ -1307,10 +1307,18 @@ void test_project_zernike_b1_face() {
 
 // Projections that aren't supported for meshes with a Zernike radial dimension
 // are ERRORs (also in release builds), because they would otherwise silently
-// give wrong values. AMR can h-refine these radial dimensions.
+// give wrong values. AMR can h-refine these radial dimensions, but only the
+// projections from a parent to its children (splits) are supported, not the
+// projections from the children to their parent (joins).
 void test_project_zernike_errors() {
   const auto full_2d = make_array<2>(SegmentSize::Full);
   const auto full_3d = make_array<3>(SegmentSize::Full);
+  const auto lower_2d = std::array{SegmentSize::LowerHalf, SegmentSize::Full};
+  const auto upper_2d = std::array{SegmentSize::UpperHalf, SegmentSize::Full};
+  const auto lower_3d =
+      std::array{SegmentSize::LowerHalf, SegmentSize::Full, SegmentSize::Full};
+  const auto upper_3d =
+      std::array{SegmentSize::UpperHalf, SegmentSize::Full, SegmentSize::Full};
   {
     INFO("ZernikeB1");
     const auto zernike_b1_quadratures =
@@ -1320,107 +1328,136 @@ void test_project_zernike_errors() {
         {{4, 5, 1}}, bases::cartoon_cylinder_inner<>, zernike_b1_quadratures};
     const Mesh<3> target{
         {{5, 5, 1}}, bases::cartoon_cylinder_inner<>, zernike_b1_quadratures};
+    const Mesh<3> coarser_target{
+        {{3, 5, 1}}, bases::cartoon_cylinder_inner<>, zernike_b1_quadratures};
+    // The upper child of a split ZernikeB1 element has a Legendre radial
+    // dimension
+    const Mesh<3> upper_child{{{7, 5, 1}},
+                              bases::cartoon_cylinder<>,
+                              {{Quadrature::GaussLobatto, Quadrature::Gauss,
+                                Quadrature::AxialSymmetry}}};
     const DataVector data(source.number_of_grid_points(), 1.0);
+    const DataVector upper_child_data(upper_child.number_of_grid_points(), 1.0);
     CHECK_THROWS_WITH(
         Spectral::project(data, source, target, full_3d, full_3d),
         Catch::Matchers::ContainsSubstring("must be Even or Odd"));
     CHECK_THROWS_WITH(
-        Spectral::project(data, source, source,
-                          std::array{SegmentSize::LowerHalf, SegmentSize::Full,
-                                     SegmentSize::Full},
-                          full_3d, false, Parity::Even),
-        Catch::Matchers::ContainsSubstring(
-            "h-refinement of a ZernikeB1 dimension is not supported"));
-    // The upper child of an h-refined ZernikeB1 element has a Legendre
-    // radial dimension
-    const Mesh<3> upper_child{{{4, 5, 1}},
-                              bases::cartoon_cylinder<>,
-                              {{Quadrature::GaussLobatto, Quadrature::Gauss,
-                                Quadrature::AxialSymmetry}}};
+        Spectral::project(data, source, source, full_3d, lower_3d),
+        Catch::Matchers::ContainsSubstring("must be Even or Odd"));
     CHECK_THROWS_WITH(
-        Spectral::project(data, source, upper_child, full_3d,
-                          std::array{SegmentSize::UpperHalf, SegmentSize::Full,
-                                     SegmentSize::Full},
+        Spectral::project(data, source, source, full_3d, lower_3d, true,
+                          Parity::Even),
+        Catch::Matchers::ContainsSubstring("Massive operands can't be"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, coarser_target, full_3d, lower_3d,
                           false, Parity::Even),
-        Catch::Matchers::ContainsSubstring(
-            "Projection between a ZernikeB1 and another first dimension"));
+        Catch::Matchers::ContainsSubstring("at least as many points"));
+    CHECK_THROWS_WITH(Spectral::project(data, source, source, lower_3d, full_3d,
+                                        false, Parity::Even),
+                      Catch::Matchers::ContainsSubstring(
+                          "Unsupported projection of a ZernikeB1 dimension"));
+    CHECK_THROWS_WITH(Spectral::project(upper_child_data, upper_child, source,
+                                        upper_3d, full_3d, false, Parity::Even),
+                      Catch::Matchers::ContainsSubstring(
+                          "Unsupported projection of a ZernikeB1 dimension"));
+    CHECK_THROWS_WITH(Spectral::project(data, source, upper_child, full_3d,
+                                        full_3d, false, Parity::Even),
+                      Catch::Matchers::ContainsSubstring(
+                          "Unsupported projection of a ZernikeB1 dimension"));
   }
   {
     INFO("ZernikeB2");
-    const Mesh<2> source{{{3, 5}}, bases::disk, quadratures::disk};
-    const Mesh<2> target{{{4, 5}}, bases::disk, quadratures::disk};
+    const Mesh<2> source{{{3, 9}}, bases::disk, quadratures::disk};
+    const Mesh<2> coarser_target{{{2, 5}}, bases::disk, quadratures::disk};
+    // The upper child of a split disk is an annulus
+    const Mesh<2> annulus{{{5, 9}}, bases::annulus<>, quadratures::annulus<>};
     const DataVector data(source.number_of_grid_points(), 1.0);
+    const DataVector annulus_data(annulus.number_of_grid_points(), 1.0);
     CHECK_THROWS_WITH(
-        Spectral::project(data, source, target,
-                          std::array{SegmentSize::LowerHalf, SegmentSize::Full},
-                          full_2d),
+        Spectral::project(data, source, source, full_2d, lower_2d, true),
+        Catch::Matchers::ContainsSubstring("Massive operands can't be"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, coarser_target, full_2d, lower_2d),
+        Catch::Matchers::ContainsSubstring("at least as many radial points"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, source, lower_2d, full_2d),
         Catch::Matchers::ContainsSubstring(
-            "h-refinement of the disk dimensions"));
-    const Mesh<2> annulus{{{4, 5}}, bases::annulus<>, quadratures::annulus<>};
+            "Unsupported projection of a ZernikeB2 disk"));
+    CHECK_THROWS_WITH(
+        Spectral::project(annulus_data, annulus, source, upper_2d, full_2d),
+        Catch::Matchers::ContainsSubstring(
+            "Unsupported projection of a ZernikeB2 disk"));
     CHECK_THROWS_WITH(
         Spectral::project(data, source, annulus, full_2d, full_2d),
         Catch::Matchers::ContainsSubstring(
-            "must be ZernikeB2 disk or full-cylinder meshes"));
-    // Radial h-refinement keeps the extents: the lower child is a disk and
-    // the upper child an annulus
-    const Mesh<2> upper_child{
-        {{3, 5}}, bases::annulus<>, quadratures::annulus<>};
-    CHECK_THROWS_WITH(Spectral::project(data, source, source, full_2d,
-                                        std::array{SegmentSize::LowerHalf,
-                                                   SegmentSize::Full}),
-                      Catch::Matchers::ContainsSubstring(
-                          "h-refinement of the disk dimensions"));
-    CHECK_THROWS_WITH(Spectral::project(data, source, upper_child, full_2d,
-                                        std::array{SegmentSize::UpperHalf,
-                                                   SegmentSize::Full}),
-                      Catch::Matchers::ContainsSubstring(
-                          "must be ZernikeB2 disk or full-cylinder meshes"));
+            "Unsupported projection of a ZernikeB2 disk"));
     CHECK_THROWS_WITH(
-        Spectral::project(data, upper_child, source,
-                          std::array{SegmentSize::UpperHalf, SegmentSize::Full},
-                          full_2d),
+        Spectral::project(data, source, annulus, full_2d, lower_2d),
         Catch::Matchers::ContainsSubstring(
-            "must be ZernikeB2 disk or full-cylinder meshes"));
+            "Unsupported projection of a ZernikeB2 disk"));
     {
       INFO("Full cylinder");
       const Mesh<3> cylinder{
-          {{3, 5, 4}}, bases::full_cylinder<>, quadratures::full_cylinder<>};
+          {{3, 9, 4}}, bases::full_cylinder<>, quadratures::full_cylinder<>};
       const DataVector cylinder_data(cylinder.number_of_grid_points(), 1.0);
-      CHECK_THROWS_WITH(
-          Spectral::project(cylinder_data, cylinder, cylinder, full_3d,
-                            std::array{SegmentSize::LowerHalf,
-                                       SegmentSize::Full, SegmentSize::Full}),
-          Catch::Matchers::ContainsSubstring(
-              "h-refinement of the disk dimensions"));
+      CHECK_THROWS_WITH(Spectral::project(cylinder_data, cylinder, cylinder,
+                                          lower_3d, full_3d),
+                        Catch::Matchers::ContainsSubstring(
+                            "Unsupported projection of a ZernikeB2 disk"));
     }
   }
   {
     INFO("ZernikeB3");
     const Mesh<3> ball{
         {{3, 5, 9}}, bases::full_sphere, quadratures::full_sphere};
+    const Mesh<3> coarser_ball{
+        {{2, 3, 5}}, bases::full_sphere, quadratures::full_sphere};
+    // The upper child of a split ball is a spherical shell
     const Mesh<3> shell{
-        {{3, 5, 9}}, bases::spherical_shell<>, quadratures::spherical_shell<>};
+        {{5, 5, 9}}, bases::spherical_shell<>, quadratures::spherical_shell<>};
     const DataVector data(ball.number_of_grid_points(), 1.0);
+    const DataVector shell_data(shell.number_of_grid_points(), 1.0);
     CHECK_THROWS_WITH(
-        Spectral::project(data, ball, ball,
-                          std::array{SegmentSize::LowerHalf, SegmentSize::Full,
-                                     SegmentSize::Full},
-                          full_3d),
-        Catch::Matchers::ContainsSubstring(
-            "h-refinement of ZernikeB3 balls is not supported"));
+        Spectral::project(data, ball, ball, full_3d, lower_3d, true),
+        Catch::Matchers::ContainsSubstring("Massive operands can't be"));
     CHECK_THROWS_WITH(
-        Spectral::project(data, ball, shell, full_3d,
-                          std::array{SegmentSize::UpperHalf, SegmentSize::Full,
-                                     SegmentSize::Full}),
-        Catch::Matchers::ContainsSubstring(
-            "must be ZernikeB3 full-sphere meshes"));
+        Spectral::project(data, ball, coarser_ball, full_3d, lower_3d),
+        Catch::Matchers::ContainsSubstring("at least as many radial points"));
+    CHECK_THROWS_WITH(Spectral::project(data, ball, ball, lower_3d, full_3d),
+                      Catch::Matchers::ContainsSubstring(
+                          "Unsupported projection of a ZernikeB3 ball"));
     CHECK_THROWS_WITH(
-        Spectral::project(data, shell, ball,
-                          std::array{SegmentSize::UpperHalf, SegmentSize::Full,
-                                     SegmentSize::Full},
-                          full_3d),
+        Spectral::project(shell_data, shell, ball, upper_3d, full_3d),
         Catch::Matchers::ContainsSubstring(
-            "must be ZernikeB3 full-sphere meshes"));
+            "Unsupported projection of a ZernikeB3 ball"));
+    CHECK_THROWS_WITH(Spectral::project(data, ball, shell, full_3d, full_3d),
+                      Catch::Matchers::ContainsSubstring(
+                          "Unsupported projection of a ZernikeB3 ball"));
+  }
+}
+
+// Only the Legendre basis supports the projection from a child to its parent,
+// and only the Legendre and Chebyshev bases the projection from a parent to a
+// child, which must have at least as many points. These are ERRORs (also in
+// release builds) because AMR can request them.
+void test_h_refinement_errors() {
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    const Mesh<1> chebyshev_parent{4, Basis::Chebyshev, quadrature};
+    const Mesh<1> chebyshev_child{5, Basis::Chebyshev, quadrature};
+    for (const auto size : {SegmentSize::LowerHalf, SegmentSize::UpperHalf}) {
+      CHECK_THROWS_WITH(
+          Spectral::projection_matrix_child_to_parent(chebyshev_child,
+                                                      chebyshev_parent, size),
+          Catch::Matchers::ContainsSubstring(
+              "h-restriction (from a child to its parent) is only supported"));
+      for (const auto basis : {Basis::Legendre, Basis::Chebyshev}) {
+        CHECK_THROWS_WITH(
+            Spectral::projection_matrix_parent_to_child(
+                Mesh<1>{5, basis, quadrature}, Mesh<1>{4, basis, quadrature},
+                size),
+            Catch::Matchers::ContainsSubstring("with fewer points"));
+      }
+    }
   }
 }
 }  // namespace
@@ -1463,6 +1500,7 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.Projection",
   test_project_zernike_b1_without_parity();
   test_project_zernike_b1_face();
   test_project_zernike_errors();
+  test_h_refinement_errors();
 #ifdef SPECTRE_DEBUG
   test_fourier_and_zernikeb2_asserts();
   test_project_shell_asserts();

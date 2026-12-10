@@ -17,6 +17,7 @@
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Matrix.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/BasisFunctionValue.hpp"
 #include "NumericalAlgorithms/Spectral/CollocationPoints.hpp"
 #include "NumericalAlgorithms/Spectral/CollocationPointsAndWeights.hpp"
 #include "NumericalAlgorithms/Spectral/InterpolationMatrix.hpp"
@@ -54,10 +55,10 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
   const bool both_legendre = parent_mesh.basis(0) == Basis::Legendre and
                              child_mesh.basis(0) == Basis::Legendre;
 
-  // Chebyshev with Chebyshev (full segment only)
+  // Chebyshev with Chebyshev (any segment size, but only
+  // projection_matrix_parent_to_child() supports h-refinement)
   const bool both_chebyshev = parent_mesh.basis(0) == Basis::Chebyshev and
-                              child_mesh.basis(0) == Basis::Chebyshev and
-                              size == SegmentSize::Full;
+                              child_mesh.basis(0) == Basis::Chebyshev;
 
   // Fourier with Fourier (full segment only)
   const bool both_fourier = parent_mesh.basis(0) == Basis::Fourier and
@@ -88,7 +89,7 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
   ASSERT(both_legendre or both_chebyshev or both_fourier or both_zernike or
              fourier_zernike or zernike_fourier,
          "Unsupported projection combination. Supported: Legendre <-> Legendre "
-         "(any size), or Chebyshev <-> Chebyshev or Fourier <-> Fourier (where "
+         "or Chebyshev <-> Chebyshev (any size), or Fourier <-> Fourier (where "
          "ZernikeB2 with Equiangular quadrature also works) with no "
          "h-refinement (size must be Full). Got parent: "
              << parent_mesh << ", child: " << child_mesh << ", size: " << size);
@@ -138,6 +139,14 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
   constexpr size_t min_points_f =
       minimum_number_of_points<Basis::Fourier, Quadrature::Equiangular>;
   verify_meshes(parent_mesh, child_mesh, size);
+  // An ERROR rather than an ASSERT, because AMR can join Chebyshev elements,
+  // which would otherwise silently give wrong values
+  if (size != SegmentSize::Full and parent_mesh.basis(0) != Basis::Legendre) {
+    ERROR(
+        "h-restriction (from a child to its parent) is only supported for "
+        "the Legendre basis. Got parent: "
+        << parent_mesh << ", child: " << child_mesh << ", size: " << size);
+  }
 
   if (operand_is_massive) {
     ASSERT(parent_mesh.extents(0) <= child_mesh.extents(0),
@@ -423,11 +432,6 @@ projection_matrix_child_to_parent(
     const auto child_mesh_slice = gsl::at(child_mesh_slices, d);
     const auto parent_mesh_slice = gsl::at(parent_mesh_slices, d);
     const auto child_size = gsl::at(child_sizes, d);
-    ASSERT(child_mesh_slice.basis(0) == Basis::Legendre or
-               child_size == SegmentSize::Full,
-           "The Fourier basis does not support h-refinement: SegmentSize must "
-           "be Full in dimension "
-               << d << ", but got " << child_size);
     if (child_size == SegmentSize::Full and
         child_mesh_slice == parent_mesh_slice) {
       // No projection necessary, keep matrix the identity in this dimension
@@ -442,43 +446,58 @@ projection_matrix_child_to_parent(
 const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
                                                 const Mesh<1>& child_mesh,
                                                 const SegmentSize size) {
-  constexpr size_t max_points_l =
-      maximum_number_of_points<Basis::Legendre, Quadrature::GaussLobatto>;
-  // Legendre-Gauss meshes may have a single point (Legendre-Gauss-Lobatto
-  // meshes have at least two, so those entries are never requested)
-  constexpr size_t min_points_l =
-      minimum_number_of_points<Basis::Legendre, Quadrature::Gauss>;
+  // Legendre-Gauss and Chebyshev-Gauss meshes may have a single point
+  // (Gauss-Lobatto meshes have at least two, so those entries are never
+  // requested)
+  constexpr size_t min_points =
+      std::min(minimum_number_of_points<Basis::Legendre, Quadrature::Gauss>,
+               minimum_number_of_points<Basis::Chebyshev, Quadrature::Gauss>);
+  constexpr size_t max_points = std::max(
+      maximum_number_of_points<Basis::Legendre, Quadrature::GaussLobatto>,
+      maximum_number_of_points<Basis::Chebyshev, Quadrature::GaussLobatto>);
   verify_meshes(parent_mesh, child_mesh, size);
 
-  // For Chebyshev and Fourier (only SegmentSize::Full is supported), the
-  // element-to-mortar projection is the same spectral truncation/zero-padding
-  // as child_to_parent with roles swapped. Delegate to avoid duplicating the
-  // cached computation.
-  if (parent_mesh.basis(0) == Basis::Chebyshev or
-      parent_mesh.basis(0) == Basis::Fourier or
-      parent_mesh.basis(0) == Basis::ZernikeB2) {
+  // Without h-refinement, the element-to-mortar projection for Chebyshev and
+  // Fourier is the same spectral truncation/zero-padding as child_to_parent
+  // with roles swapped. Delegate to avoid duplicating the cached computation.
+  if (size == SegmentSize::Full and
+      (parent_mesh.basis(0) == Basis::Chebyshev or
+       parent_mesh.basis(0) == Basis::Fourier or
+       parent_mesh.basis(0) == Basis::ZernikeB2)) {
     return projection_matrix_child_to_parent(parent_mesh, child_mesh,
                                              SegmentSize::Full);
   }
+  // ERRORs rather than ASSERTs, because AMR can request these projections,
+  // which would otherwise silently give wrong values
+  if (parent_mesh.basis(0) != Basis::Legendre and
+      parent_mesh.basis(0) != Basis::Chebyshev) {
+    ERROR(
+        "h-prolongation (from a parent to its child) is only supported for "
+        "the Legendre and Chebyshev bases. Got parent: "
+        << parent_mesh << ", child: " << child_mesh << ", size: " << size);
+  }
+  if (child_mesh.extents(0) < parent_mesh.extents(0)) {
+    ERROR(
+        "Requested projection matrix to a child (or mortar) with fewer "
+        "points ("
+        << child_mesh.extents(0) << ") than the parent (or element) ("
+        << parent_mesh.extents(0) << "). Got parent: " << parent_mesh
+        << ", child: " << child_mesh << ", size: " << size);
+  }
 
-  ASSERT(child_mesh.extents(0) >= parent_mesh.extents(0),
-         "Requested projection matrix to mortar with fewer points ("
-             << child_mesh.extents(0) << ") than the element ("
-             << parent_mesh.extents(0) << ")");
-
-  // Element-to-mortar projections on Legendre meshes are interpolations.
+  // Element-to-mortar (and parent-to-child) projections on Legendre and
+  // Chebyshev meshes are interpolations, which are exact because the child
+  // represents every polynomial the parent represents.
   const auto make_interpolators = [](auto interval_transform) {
     return [interval_transform = std::move(interval_transform)](
-               const Quadrature quadrature_mortar, const size_t extents_mortar,
-               const Quadrature quadrature_element,
+               const Basis basis, const Quadrature quadrature_mortar,
+               const size_t extents_mortar, const Quadrature quadrature_element,
                const size_t extents_element) {
       if (extents_mortar < extents_element) {
         return Matrix{};
       }
-      const Mesh<1> mesh_element(extents_element, Basis::Legendre,
-                                 quadrature_element);
-      const Mesh<1> mesh_mortar(extents_mortar, Basis::Legendre,
-                                quadrature_mortar);
+      const Mesh<1> mesh_element(extents_element, basis, quadrature_element);
+      const Mesh<1> mesh_mortar(extents_mortar, basis, quadrature_mortar);
       return interpolation_matrix(
           mesh_element, interval_transform(collocation_points(mesh_mortar)));
     };
@@ -486,46 +505,48 @@ const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
 
   switch (size) {
     case SegmentSize::Full: {
-      const static auto cache =
-          make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                              Quadrature::GaussLobatto>,
-                             CacheRange<min_points_l, max_points_l + 1>,
-                             CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                              Quadrature::GaussLobatto>,
-                             CacheRange<min_points_l, max_points_l + 1>>(
-              make_interpolators([](const DataVector& x) { return x; }));
-      return cache(child_mesh.quadrature(0), child_mesh.extents(0),
-                   parent_mesh.quadrature(0), parent_mesh.extents(0));
+      const static auto cache = make_runtime_cache<
+          CacheEnumeration<Basis, Basis::Legendre, Basis::Chebyshev>,
+          CacheEnumeration<Quadrature, Quadrature::Gauss,
+                           Quadrature::GaussLobatto>,
+          CacheRange<min_points, max_points + 1>,
+          CacheEnumeration<Quadrature, Quadrature::Gauss,
+                           Quadrature::GaussLobatto>,
+          CacheRange<min_points, max_points + 1>>(
+          make_interpolators([](const DataVector& x) { return x; }));
+      return cache(parent_mesh.basis(0), child_mesh.quadrature(0),
+                   child_mesh.extents(0), parent_mesh.quadrature(0),
+                   parent_mesh.extents(0));
     }
 
     case SegmentSize::UpperHalf: {
-      const static auto cache =
-          make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                              Quadrature::GaussLobatto>,
-                             CacheRange<min_points_l, max_points_l + 1>,
-                             CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                              Quadrature::GaussLobatto>,
-                             CacheRange<min_points_l, max_points_l + 1>>(
-              make_interpolators([](const DataVector& x) {
-                return DataVector(0.5 * (x + 1.));
-              }));
-      return cache(child_mesh.quadrature(0), child_mesh.extents(0),
-                   parent_mesh.quadrature(0), parent_mesh.extents(0));
+      const static auto cache = make_runtime_cache<
+          CacheEnumeration<Basis, Basis::Legendre, Basis::Chebyshev>,
+          CacheEnumeration<Quadrature, Quadrature::Gauss,
+                           Quadrature::GaussLobatto>,
+          CacheRange<min_points, max_points + 1>,
+          CacheEnumeration<Quadrature, Quadrature::Gauss,
+                           Quadrature::GaussLobatto>,
+          CacheRange<min_points, max_points + 1>>(make_interpolators(
+          [](const DataVector& x) { return DataVector(0.5 * (x + 1.)); }));
+      return cache(parent_mesh.basis(0), child_mesh.quadrature(0),
+                   child_mesh.extents(0), parent_mesh.quadrature(0),
+                   parent_mesh.extents(0));
     }
 
     case SegmentSize::LowerHalf: {
-      const static auto cache =
-          make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                              Quadrature::GaussLobatto>,
-                             CacheRange<min_points_l, max_points_l + 1>,
-                             CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                              Quadrature::GaussLobatto>,
-                             CacheRange<min_points_l, max_points_l + 1>>(
-              make_interpolators([](const DataVector& x) {
-                return DataVector(0.5 * (x - 1.));
-              }));
-      return cache(child_mesh.quadrature(0), child_mesh.extents(0),
-                   parent_mesh.quadrature(0), parent_mesh.extents(0));
+      const static auto cache = make_runtime_cache<
+          CacheEnumeration<Basis, Basis::Legendre, Basis::Chebyshev>,
+          CacheEnumeration<Quadrature, Quadrature::Gauss,
+                           Quadrature::GaussLobatto>,
+          CacheRange<min_points, max_points + 1>,
+          CacheEnumeration<Quadrature, Quadrature::Gauss,
+                           Quadrature::GaussLobatto>,
+          CacheRange<min_points, max_points + 1>>(make_interpolators(
+          [](const DataVector& x) { return DataVector(0.5 * (x - 1.)); }));
+      return cache(parent_mesh.basis(0), child_mesh.quadrature(0),
+                   child_mesh.extents(0), parent_mesh.quadrature(0),
+                   parent_mesh.extents(0));
     }
 
     default:
@@ -546,11 +567,6 @@ projection_matrix_parent_to_child(
     const auto child_mesh_slice = gsl::at(child_mesh_slices, d);
     const auto parent_mesh_slice = gsl::at(parent_mesh_slices, d);
     const auto child_size = gsl::at(child_sizes, d);
-    ASSERT(child_mesh_slice.basis(0) == Basis::Legendre or
-               child_size == SegmentSize::Full,
-           "The Fourier basis does not support h-refinement: SegmentSize must "
-           "be Full in dimension "
-               << d << ", but got " << child_size);
     if (child_size == SegmentSize::Full and
         child_mesh_slice == parent_mesh_slice) {
       // No projection necessary, keep matrix the identity in this dimension
@@ -695,25 +711,95 @@ Matrix zernike_radial_projection_matrix(const size_t m, const size_t from_n_r,
          nodal_to_modal.spacing(), 0.0, result.data(), result.spacing());
   return result;
 }
-}  // namespace
+// The matrix that projects the Zernike modes R_n^m (with fixed m, and
+// n = m, m + 2, ... <= 2 N - 2) on a radial dimension with `source_n_r`
+// (GaussRadauUpper) points to one of the two children it is split into:
+// - The lower child (`LowerHalf`, r in [0, 1/2]) has the same Zernike basis.
+//   The modes are of the form r^m q(r^2), with q a polynomial, which halving r
+//   preserves, so a child with at least as many points represents them
+//   exactly: the matrix evaluates them at the child's points.
+// - The upper child (`UpperHalf`, r in [1/2, 1]) has a Legendre basis. The
+//   matrix is the (unweighted) L2 projection to the polynomials the child
+//   represents, which is exact if it has at least 2 N - 1 points.
+template <Basis BasisType>
+Matrix zernike_radial_split_matrix(const size_t m, const size_t source_n_r,
+                                   const Mesh<1>& target_mesh,
+                                   const SegmentSize target_size) {
+  ASSERT(target_size == SegmentSize::LowerHalf or
+             target_size == SegmentSize::UpperHalf,
+         "Expected the segment size of a child, got " << target_size);
+  const size_t target_n_r = target_mesh.extents(0);
+  const size_t n_max = 2 * source_n_r - 2;
+  if (m > n_max) {
+    return Matrix(target_n_r, source_n_r, 0.0);
+  }
+  const Matrix& nodal_to_modal =
+      nodal_to_modal_matrix<BasisType, Quadrature::GaussRadauUpper>(source_n_r,
+                                                                    m, n_max);
+  const size_t num_modes = nodal_to_modal.rows();
+  // The values of the source modes at the points `child_x` (logical
+  // coordinates of the child), mapped to the parent
+  const auto mode_values = [&](const DataVector& child_x) {
+    const DataVector parent_x = target_size == SegmentSize::LowerHalf
+                                    ? DataVector{0.5 * (child_x - 1.0)}
+                                    : DataVector{0.5 * (child_x + 1.0)};
+    Matrix result(child_x.size(), num_modes);
+    for (size_t k = 0; k < num_modes; ++k) {
+      const DataVector values =
+          compute_basis_function_value<BasisType>(m + 2 * k, m, parent_x);
+      for (size_t i = 0; i < child_x.size(); ++i) {
+        result(i, k) = values[i];
+      }
+    }
+    return result;
+  };
+  if (target_size == SegmentSize::LowerHalf) {
+    return mode_values(collocation_points(target_mesh)) * nodal_to_modal;
+  }
+  // The Legendre coefficients (P_k, f) / (P_k, P_k) on the upper child, with a
+  // Gauss quadrature that integrates the products exactly (f has degree at
+  // most n_max). The quadrature may need more points than a Legendre mesh can
+  // have, so don't use the cached matrices.
+  const size_t num_quadrature_points = std::max(target_n_r, n_max + 1);
+  const auto [quadrature_points, quadrature_weights] =
+      compute_collocation_points_and_weights<Basis::Legendre,
+                                             Quadrature::Gauss>(
+          num_quadrature_points);
+  const DataVector& target_points = collocation_points(target_mesh);
+  Matrix analysis(target_n_r, num_quadrature_points);
+  Matrix synthesis(target_n_r, target_n_r);
+  for (size_t k = 0; k < target_n_r; ++k) {
+    const DataVector legendre_at_quadrature_points =
+        compute_basis_function_value<Basis::Legendre>(k, quadrature_points);
+    const double norm =
+        sum(quadrature_weights * square(legendre_at_quadrature_points));
+    for (size_t q = 0; q < num_quadrature_points; ++q) {
+      analysis(k, q) =
+          quadrature_weights[q] * legendre_at_quadrature_points[q] / norm;
+    }
+    const DataVector legendre_at_target_points =
+        compute_basis_function_value<Basis::Legendre>(k, target_points);
+    for (size_t i = 0; i < target_n_r; ++i) {
+      synthesis(i, k) = legendre_at_target_points[i];
+    }
+  }
+  return synthesis * analysis * mode_values(quadrature_points) * nodal_to_modal;
+}
 
-void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
-                              const double* const source_data,
-                              const size_t num_disks, const size_t source_n_r,
-                              const size_t source_n_phi,
-                              const size_t target_n_r,
-                              const size_t target_n_phi,
-                              const bool operand_is_massive) {
+// Projects `num_disks` disks of `source_n_r` x `source_n_phi` points (a
+// ZernikeB2 disk) to disks of `target_n_r` x `target_n_phi` points (a ZernikeB2
+// disk, or an annulus with a Legendre radial and a Fourier angular dimension),
+// applying the radial matrix `radial_matrices[m]` to the angular modes m
+void project_disks(const gsl::not_null<double*> result_data,
+                   const double* const source_data, const size_t num_disks,
+                   const size_t source_n_r, const size_t source_n_phi,
+                   const size_t target_n_r, const size_t target_n_phi,
+                   const std::vector<Matrix>& radial_matrices,
+                   const bool operand_is_massive) {
   ASSERT(source_n_phi % 2 == 1 and target_n_phi % 2 == 1,
          "The number of angular points of a disk must be odd, got "
              << source_n_phi << " (source) and " << target_n_phi
              << " (target).");
-  ASSERT(source_n_phi / 2 <= 2 * source_n_r - 2 and
-             target_n_phi / 2 <= 2 * target_n_r - 2,
-         "The highest angular mode of a disk, N_phi / 2, can't exceed the "
-         "highest radial mode, 2 N_r - 2. Got (N_r, N_phi) = ("
-             << source_n_r << ", " << source_n_phi << ") (source) and ("
-             << target_n_r << ", " << target_n_phi << ") (target).");
   // Each disk u (N_r x N_phi, column-major) is projected as
   // u_target = sum_j R_{m(j)} (u_source A)_j B_j, where j runs over the
   // angular (Fourier) modes 1, cos(phi), sin(phi), cos(2 phi), ... that both
@@ -723,6 +809,10 @@ void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
   // transpose of the Fourier modal-to-nodal matrix of the target. For massive
   // operands we transpose the projection from the target to the source.
   const size_t num_angular_modes = std::min(source_n_phi, target_n_phi);
+  ASSERT(radial_matrices.size() > num_angular_modes / 2,
+         "Expected a radial matrix for each angular mode m <= "
+             << num_angular_modes / 2 << ", got " << radial_matrices.size()
+             << " radial matrices.");
   const Matrix& source_nodal_to_modal =
       nodal_to_modal_matrix<Basis::Fourier, Quadrature::Equiangular>(
           source_n_phi);
@@ -741,16 +831,6 @@ void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
   const Matrix angular_synthesis =
       operand_is_massive ? target_nodal_to_modal
                          : Matrix(blaze::trans(target_modal_to_nodal));
-  std::vector<Matrix> radial_matrices{};
-  for (size_t m = 0; m <= num_angular_modes / 2; ++m) {
-    radial_matrices.push_back(
-        operand_is_massive
-            ? Matrix(blaze::trans(
-                  zernike_radial_projection_matrix<Basis::ZernikeB2>(
-                      m, target_n_r, source_n_r)))
-            : zernike_radial_projection_matrix<Basis::ZernikeB2>(m, source_n_r,
-                                                                 target_n_r));
-  }
   const size_t source_points_per_disk = source_n_r * source_n_phi;
   const size_t target_points_per_disk = target_n_r * target_n_phi;
   const gsl::span<const double> source_span(source_data,
@@ -779,30 +859,30 @@ void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
   }
 }
 
-void project_zernike_b3_balls(const gsl::not_null<double*> result_data,
-                              const double* const source_data,
-                              const size_t num_components,
-                              const size_t source_n_r, const size_t target_n_r,
-                              const bool operand_is_massive) {
-  ASSERT(source_n_r >= 2 and target_n_r >= 2,
-         "A ZernikeB3 ball needs at least 2 radial points, got "
-             << source_n_r << " (source) and " << target_n_r << " (target).");
+// Projects `num_components` ZernikeB3 balls with `source_n_r` radial points to
+// balls with `target_n_r` radial points (and `target_l_max` = 2 N_r - 2), or to
+// spherical shells with `target_n_r` (Legendre) radial points and angular
+// resolution `target_l_max`, applying the radial matrix `radial_matrices[l]`
+// to the modes of angular degree l
+void project_balls(const gsl::not_null<double*> result_data,
+                   const double* const source_data, const size_t num_components,
+                   const size_t source_n_r, const size_t target_n_r,
+                   const size_t target_l_max,
+                   const std::vector<Matrix>& radial_matrices,
+                   const bool operand_is_massive) {
   const size_t source_l_max = 2 * source_n_r - 2;
-  const size_t target_l_max = 2 * target_n_r - 2;
+  ASSERT(radial_matrices.size() > target_l_max,
+         "Expected a radial matrix for each angular degree l <= "
+             << target_l_max << ", got " << radial_matrices.size()
+             << " radial matrices.");
+  ASSERT(not operand_is_massive or target_l_max == 2 * target_n_r - 2,
+         "Massive operands can only be projected to a ZernikeB3 ball.");
   const ylm::Spherepack& ylm_source = ylm::get_spherepack_cache(source_l_max);
   const ylm::Spherepack& ylm_target = ylm::get_spherepack_cache(target_l_max);
   const size_t source_points_per_component =
       source_n_r * ylm_source.physical_size();
   const size_t target_points_per_component =
       target_n_r * ylm_target.physical_size();
-  // The radial matrix for the angular degree l
-  std::vector<Matrix> radial_matrices{};
-  radial_matrices.reserve(target_l_max + 1);
-  for (size_t l = 0; l <= target_l_max; ++l) {
-    radial_matrices.push_back(
-        zernike_radial_projection_matrix<Basis::ZernikeB3>(l, source_n_r,
-                                                           target_n_r));
-  }
   // For massive operands, conjugate by the quadrature weights
   const auto weights = [](const size_t n_r, const ylm::Spherepack& ylm) {
     const DataVector& radial_weights =
@@ -876,6 +956,56 @@ void project_zernike_b3_balls(const gsl::not_null<double*> result_data,
   }
 }
 
+}  // namespace
+
+void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
+                              const double* const source_data,
+                              const size_t num_disks, const size_t source_n_r,
+                              const size_t source_n_phi,
+                              const size_t target_n_r,
+                              const size_t target_n_phi,
+                              const bool operand_is_massive) {
+  ASSERT(source_n_phi / 2 <= 2 * source_n_r - 2 and
+             target_n_phi / 2 <= 2 * target_n_r - 2,
+         "The highest angular mode of a disk, N_phi / 2, can't exceed the "
+         "highest radial mode, 2 N_r - 2. Got (N_r, N_phi) = ("
+             << source_n_r << ", " << source_n_phi << ") (source) and ("
+             << target_n_r << ", " << target_n_phi << ") (target).");
+  std::vector<Matrix> radial_matrices{};
+  for (size_t m = 0; m <= std::min(source_n_phi, target_n_phi) / 2; ++m) {
+    radial_matrices.push_back(
+        operand_is_massive
+            ? Matrix(blaze::trans(
+                  zernike_radial_projection_matrix<Basis::ZernikeB2>(
+                      m, target_n_r, source_n_r)))
+            : zernike_radial_projection_matrix<Basis::ZernikeB2>(m, source_n_r,
+                                                                 target_n_r));
+  }
+  project_disks(result_data, source_data, num_disks, source_n_r, source_n_phi,
+                target_n_r, target_n_phi, radial_matrices, operand_is_massive);
+}
+
+void project_zernike_b3_balls(const gsl::not_null<double*> result_data,
+                              const double* const source_data,
+                              const size_t num_components,
+                              const size_t source_n_r, const size_t target_n_r,
+                              const bool operand_is_massive) {
+  ASSERT(source_n_r >= 2 and target_n_r >= 2,
+         "A ZernikeB3 ball needs at least 2 radial points, got "
+             << source_n_r << " (source) and " << target_n_r << " (target).");
+  const size_t target_l_max = 2 * target_n_r - 2;
+  // The radial matrix for the angular degree l
+  std::vector<Matrix> radial_matrices{};
+  radial_matrices.reserve(target_l_max + 1);
+  for (size_t l = 0; l <= target_l_max; ++l) {
+    radial_matrices.push_back(
+        zernike_radial_projection_matrix<Basis::ZernikeB3>(l, source_n_r,
+                                                           target_n_r));
+  }
+  project_balls(result_data, source_data, num_components, source_n_r,
+                target_n_r, target_l_max, radial_matrices, operand_is_massive);
+}
+
 namespace {
 // Whether `mesh` is a ZernikeB2 disk (in its first two dimensions)
 template <size_t Dim>
@@ -910,44 +1040,88 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
                              target_mesh.number_of_grid_points());
   // Handle ZernikeB3 balls (before spherical shells, so that projections
   // between a ball and a shell are caught). The checks are ERRORs rather than
-  // ASSERTs because AMR can h-refine the radial dimension of a ball, which
-  // this projection doesn't support, and would otherwise silently give wrong
-  // values.
+  // ASSERTs because AMR can request unsupported projections (e.g. joins),
+  // which would otherwise silently give wrong values.
   if constexpr (Dim == 3) {
     if (source_mesh.basis(0) == Basis::ZernikeB3 or
         target_mesh.basis(0) == Basis::ZernikeB3) {
-      if (source_mesh.basis(0) != Basis::ZernikeB3 or
-          target_mesh.basis(0) != Basis::ZernikeB3) {
-        ERROR(
-            "Both source and target meshes must be ZernikeB3 full-sphere "
-            "meshes, got source "
-            << source_mesh << " and target " << target_mesh);
-      }
-      if (source_sizes != make_array<Dim>(SegmentSize::Full) or
-          target_sizes != make_array<Dim>(SegmentSize::Full)) {
+      const auto full_sizes = make_array<Dim>(SegmentSize::Full);
+      const bool source_is_full_ball =
+          source_mesh.basis(0) == Basis::ZernikeB3 and
+          source_sizes == full_sizes;
+      const bool target_is_ball = target_mesh.basis(0) == Basis::ZernikeB3;
+      const bool target_is_shell =
+          target_mesh.basis(0) == Basis::Legendre and
+          target_mesh.basis(1) == Basis::SphericalHarmonic and
+          target_mesh.basis(2) == Basis::SphericalHarmonic;
+      const bool is_p_projection =
+          source_is_full_ball and target_is_ball and target_sizes == full_sizes;
+      const bool is_lower_split =
+          source_is_full_ball and target_is_ball and
+          target_sizes == std::array{SegmentSize::LowerHalf, SegmentSize::Full,
+                                     SegmentSize::Full};
+      const bool is_upper_split =
+          source_is_full_ball and target_is_shell and
+          target_sizes == std::array{SegmentSize::UpperHalf, SegmentSize::Full,
+                                     SegmentSize::Full};
+      if (not(is_p_projection or is_lower_split or is_upper_split)) {
         using ::operator<<;
         ERROR(
-            "h-refinement of ZernikeB3 balls is not supported, so the segment "
-            "sizes must be Full. Got source sizes "
-            << source_sizes << " and target sizes " << target_sizes
-            << " for source mesh " << source_mesh << " and target mesh "
-            << target_mesh);
+            "Unsupported projection of a ZernikeB3 ball. Supported are the "
+            "projection from a ball to a ball (p-refinement), and the "
+            "projections from a ball to the children it is split into in the "
+            "radial dimension: a ball (LowerHalf) and a spherical shell with a "
+            "Legendre radial dimension (UpperHalf). Got source mesh "
+            << source_mesh << " with sizes " << source_sizes
+            << " and target mesh " << target_mesh << " with sizes "
+            << target_sizes);
       }
       ASSERT(source_mesh.extents(1) == 2 * source_mesh.extents(0) - 1 and
                  source_mesh.extents(2) == 2 * source_mesh.extents(1) - 1 and
-                 target_mesh.extents(1) == 2 * target_mesh.extents(0) - 1 and
+                 (target_is_shell or
+                  target_mesh.extents(1) == 2 * target_mesh.extents(0) - 1) and
                  target_mesh.extents(2) == 2 * target_mesh.extents(1) - 1,
              "ZernikeB3 projection assumes (N_r, 2 N_r - 1, 4 N_r - 3) "
-             "points, got source "
+             "points on a ball, and (N_r, L + 1, 2 L + 1) points on a "
+             "spherical shell, got source "
                  << source_mesh << " and target " << target_mesh);
-      if (source_mesh == target_mesh) {
+      if (is_p_projection and source_mesh == target_mesh) {
         *result = source;
         return;
       }
       if constexpr (std::is_same_v<VectorType, DataVector>) {
-        project_zernike_b3_balls(make_not_null(result->data()), source.data(),
-                                 num_components, source_mesh.extents(0),
-                                 target_mesh.extents(0), operand_is_massive);
+        const size_t source_n_r = source_mesh.extents(0);
+        const size_t target_n_r = target_mesh.extents(0);
+        if (is_p_projection) {
+          project_zernike_b3_balls(make_not_null(result->data()), source.data(),
+                                   num_components, source_n_r, target_n_r,
+                                   operand_is_massive);
+          return;
+        }
+        if (operand_is_massive) {
+          ERROR(
+              "Massive operands can't be projected from a ZernikeB3 ball to "
+              "its children. Got source mesh "
+              << source_mesh << " and target mesh " << target_mesh);
+        }
+        if (is_lower_split and target_n_r < source_n_r) {
+          ERROR(
+              "The child of a ZernikeB3 ball (LowerHalf) must have at least "
+              "as many radial points as its parent. Got source mesh "
+              << source_mesh << " and target mesh " << target_mesh);
+        }
+        const size_t target_l_max = target_mesh.extents(1) - 1;
+        std::vector<Matrix> radial_matrices{};
+        radial_matrices.reserve(target_l_max + 1);
+        for (size_t l = 0; l <= target_l_max; ++l) {
+          radial_matrices.push_back(
+              zernike_radial_split_matrix<Basis::ZernikeB3>(
+                  l, source_n_r, target_mesh.slice_through(0),
+                  target_sizes[0]));
+        }
+        project_balls(make_not_null(result->data()), source.data(),
+                      num_components, source_n_r, target_n_r, target_l_max,
+                      radial_matrices, false);
         return;
       } else {
         ERROR(
@@ -1019,69 +1193,109 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
     }
   }
   // Handle ZernikeB2 disks and full cylinders. If the radial extent changes,
-  // project each disk with project_zernike_b2_disks. Otherwise the
-  // tensor-product projection handles changes of the other extents.
+  // or the radial dimension is split, project each disk with
+  // project_disks(). Otherwise the tensor-product projection handles changes
+  // of the other extents.
   if constexpr (Dim == 2 or Dim == 3) {
     if (is_zernike_b2_disk(source_mesh) or is_zernike_b2_disk(target_mesh)) {
-      // ERRORs rather than ASSERTs, because AMR can h-refine the radial
-      // dimension of a disk (keeping the extents), which this projection
-      // doesn't support, and would otherwise silently give wrong values
-      if (not is_zernike_b2_disk(source_mesh) or
-          not is_zernike_b2_disk(target_mesh)) {
-        ERROR(
-            "Both source and target meshes must be ZernikeB2 disk or "
-            "full-cylinder meshes, got source "
-            << source_mesh << " and target " << target_mesh);
-      }
-      if (source_sizes[0] != SegmentSize::Full or
-          source_sizes[1] != SegmentSize::Full or
-          target_sizes[0] != SegmentSize::Full or
-          target_sizes[1] != SegmentSize::Full) {
+      // ERRORs rather than ASSERTs, because AMR can request unsupported
+      // projections (e.g. joins), which would otherwise silently give wrong
+      // values
+      const bool source_is_full_disk = is_zernike_b2_disk(source_mesh) and
+                                       source_sizes[0] == SegmentSize::Full and
+                                       source_sizes[1] == SegmentSize::Full;
+      const bool target_is_disk = is_zernike_b2_disk(target_mesh);
+      const bool target_is_annulus =
+          target_mesh.basis(0) == Basis::Legendre and
+          target_mesh.basis(1) == Basis::Fourier and
+          target_mesh.quadrature(1) == Quadrature::Equiangular;
+      const bool is_p_projection = source_is_full_disk and target_is_disk and
+                                   target_sizes[0] == SegmentSize::Full and
+                                   target_sizes[1] == SegmentSize::Full;
+      const bool is_lower_split = source_is_full_disk and target_is_disk and
+                                  target_sizes[0] == SegmentSize::LowerHalf and
+                                  target_sizes[1] == SegmentSize::Full;
+      const bool is_upper_split = source_is_full_disk and target_is_annulus and
+                                  target_sizes[0] == SegmentSize::UpperHalf and
+                                  target_sizes[1] == SegmentSize::Full;
+      if (not(is_p_projection or is_lower_split or is_upper_split)) {
         using ::operator<<;
         ERROR(
-            "h-refinement of the disk dimensions of a ZernikeB2 disk or full "
-            "cylinder is not supported, so their segment sizes must be Full. "
-            "Got source sizes "
-            << source_sizes << " and target sizes " << target_sizes
-            << " for source mesh " << source_mesh << " and target mesh "
-            << target_mesh);
+            "Unsupported projection of a ZernikeB2 disk or full cylinder. "
+            "Supported are the projection from a disk to a disk "
+            "(p-refinement), and the projections from a disk to the children "
+            "it is split into in the radial dimension: a disk (LowerHalf) and "
+            "an annulus with a Legendre radial and a Fourier angular "
+            "dimension (UpperHalf). Got source mesh "
+            << source_mesh << " with sizes " << source_sizes
+            << " and target mesh " << target_mesh << " with sizes "
+            << target_sizes);
       }
-    }
-    if (is_zernike_b2_disk(source_mesh) and
-        source_mesh.extents(0) != target_mesh.extents(0)) {
-      if constexpr (std::is_same_v<VectorType, DataVector>) {
-        // In 3D, project the third dimension first (unless its mesh and
-        // segment size don't change), then each disk
-        const DataVector projected_source = [&]() -> DataVector {
-          if constexpr (Dim == 3) {
-            static const Matrix identity{};
-            const Matrix& third_dim_matrix = projection_matrices<1>(
-                source_mesh.slice_through(2), target_mesh.slice_through(2),
-                {{source_sizes[2]}}, {{target_sizes[2]}},
-                operand_is_massive)[0];
-            if (third_dim_matrix != identity) {
-              return apply_matrices(
-                  std::array{std::cref(identity), std::cref(identity),
-                             std::cref(third_dim_matrix)},
-                  source, source_mesh.extents());
-            }
+      const size_t source_n_r = source_mesh.extents(0);
+      const size_t target_n_r = target_mesh.extents(0);
+      if (is_lower_split or is_upper_split or source_n_r != target_n_r) {
+        if constexpr (std::is_same_v<VectorType, DataVector>) {
+          if (not is_p_projection and operand_is_massive) {
+            ERROR(
+                "Massive operands can't be projected from a ZernikeB2 disk "
+                "to its children. Got source mesh "
+                << source_mesh << " and target mesh " << target_mesh);
           }
-          return {};
-        }();
-        const DataVector& disk_source =
-            projected_source.size() == 0 ? source : projected_source;
-        const size_t num_disks = disk_source.size() / (source_mesh.extents(0) *
-                                                       source_mesh.extents(1));
-        project_zernike_b2_disks(
-            make_not_null(result->data()), disk_source.data(), num_disks,
-            source_mesh.extents(0), source_mesh.extents(1),
-            target_mesh.extents(0), target_mesh.extents(1), operand_is_massive);
-        return;
-      } else {
-        ERROR(
-            "Changing the radial extent of a ZernikeB2 disk is only supported "
-            "for real data. Got source mesh "
-            << source_mesh << " and target mesh " << target_mesh);
+          if (is_lower_split and target_n_r < source_n_r) {
+            ERROR(
+                "The child of a ZernikeB2 disk (LowerHalf) must have at least "
+                "as many radial points as its parent. Got source mesh "
+                << source_mesh << " and target mesh " << target_mesh);
+          }
+          // In 3D, project the third dimension first (unless its mesh and
+          // segment size don't change), then each disk
+          const DataVector projected_source = [&]() -> DataVector {
+            if constexpr (Dim == 3) {
+              static const Matrix identity{};
+              const Matrix& third_dim_matrix = projection_matrices<1>(
+                  source_mesh.slice_through(2), target_mesh.slice_through(2),
+                  {{source_sizes[2]}}, {{target_sizes[2]}},
+                  operand_is_massive)[0];
+              if (third_dim_matrix != identity) {
+                return apply_matrices(
+                    std::array{std::cref(identity), std::cref(identity),
+                               std::cref(third_dim_matrix)},
+                    source, source_mesh.extents());
+              }
+            }
+            return {};
+          }();
+          const DataVector& disk_source =
+              projected_source.size() == 0 ? source : projected_source;
+          const size_t source_n_phi = source_mesh.extents(1);
+          const size_t target_n_phi = target_mesh.extents(1);
+          const size_t num_disks =
+              disk_source.size() / (source_n_r * source_n_phi);
+          if (is_p_projection) {
+            project_zernike_b2_disks(make_not_null(result->data()),
+                                     disk_source.data(), num_disks, source_n_r,
+                                     source_n_phi, target_n_r, target_n_phi,
+                                     operand_is_massive);
+          } else {
+            std::vector<Matrix> radial_matrices{};
+            for (size_t m = 0; m <= std::min(source_n_phi, target_n_phi) / 2;
+                 ++m) {
+              radial_matrices.push_back(
+                  zernike_radial_split_matrix<Basis::ZernikeB2>(
+                      m, source_n_r, target_mesh.slice_through(0),
+                      target_sizes[0]));
+            }
+            project_disks(make_not_null(result->data()), disk_source.data(),
+                          num_disks, source_n_r, source_n_phi, target_n_r,
+                          target_n_phi, radial_matrices, false);
+          }
+          return;
+        } else {
+          ERROR(
+              "Changing the radial extent of a ZernikeB2 disk, or splitting "
+              "it, is only supported for real data. Got source mesh "
+              << source_mesh << " and target mesh " << target_mesh);
+        }
       }
     }
   }
@@ -1091,51 +1305,75 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
   if constexpr (Dim == 2 or Dim == 3) {
     if (source_mesh.basis(0) == Basis::ZernikeB1 or
         target_mesh.basis(0) == Basis::ZernikeB1) {
-      // ERRORs rather than ASSERTs, because AMR can h-refine a ZernikeB1
-      // dimension, which this projection doesn't support, and projecting with
-      // the wrong parity would otherwise silently give wrong values
-      if (source_mesh.basis(0) != Basis::ZernikeB1 or
-          target_mesh.basis(0) != Basis::ZernikeB1 or
-          source_mesh.quadrature(0) != Quadrature::GaussRadauUpper or
-          target_mesh.quadrature(0) != Quadrature::GaussRadauUpper) {
+      // ERRORs rather than ASSERTs, because AMR can request unsupported
+      // projections (e.g. joins), and projecting with the wrong parity would
+      // otherwise silently give wrong values
+      const bool source_is_full_b1 =
+          source_mesh.basis(0) == Basis::ZernikeB1 and
+          source_mesh.quadrature(0) == Quadrature::GaussRadauUpper and
+          source_sizes[0] == SegmentSize::Full;
+      const bool target_is_b1 =
+          target_mesh.basis(0) == Basis::ZernikeB1 and
+          target_mesh.quadrature(0) == Quadrature::GaussRadauUpper;
+      const bool is_p_projection = source_is_full_b1 and target_is_b1 and
+                                   target_sizes[0] == SegmentSize::Full;
+      const bool is_lower_split = source_is_full_b1 and target_is_b1 and
+                                  target_sizes[0] == SegmentSize::LowerHalf;
+      const bool is_upper_split = source_is_full_b1 and
+                                  target_mesh.basis(0) == Basis::Legendre and
+                                  target_sizes[0] == SegmentSize::UpperHalf;
+      if (not(is_p_projection or is_lower_split or is_upper_split)) {
         ERROR(
-            "Projection between a ZernikeB1 and another first dimension is "
-            "not supported. Got source "
-            << source_mesh << " and target " << target_mesh);
-      }
-      if (source_sizes[0] != SegmentSize::Full or
-          target_sizes[0] != SegmentSize::Full) {
-        ERROR(
-            "h-refinement of a ZernikeB1 dimension is not supported, so its "
-            "segment sizes must be Full. Got source size "
-            << source_sizes[0] << " and target size " << target_sizes[0]
-            << " for source mesh " << source_mesh << " and target mesh "
-            << target_mesh);
+            "Unsupported projection of a ZernikeB1 dimension. Supported are "
+            "the projection from a ZernikeB1 dimension to a ZernikeB1 "
+            "dimension (p-refinement), and the projections from a ZernikeB1 "
+            "dimension to the children it is split into: a ZernikeB1 "
+            "dimension (LowerHalf) and a Legendre dimension (UpperHalf). Got "
+            "source mesh "
+            << source_mesh << " with size " << source_sizes[0]
+            << " and target mesh " << target_mesh << " with size "
+            << target_sizes[0]);
       }
       const size_t source_n_r = source_mesh.extents(0);
       const size_t target_n_r = target_mesh.extents(0);
       // For massive operands, transpose the projection from the target to the
       // source (an empty matrix is the identity). The parity is needed only
-      // if the ZernikeB1 extent changes.
+      // if the ZernikeB1 extent changes or the dimension is split.
       const Matrix radial_matrix = [&]() -> Matrix {
-        if (source_n_r == target_n_r) {
+        if (is_p_projection and source_n_r == target_n_r) {
           return Matrix{};
         }
         if (parity != Parity::Even and parity != Parity::Odd) {
           ERROR(
               "The parity of the data must be Even or Odd to change the "
-              "extent of a ZernikeB1 dimension, got "
+              "extent of a ZernikeB1 dimension or to split it, got "
               << parity << ". Source mesh " << source_mesh << ", target mesh "
               << target_mesh);
         }
         const size_t m = parity == Parity::Even ? 0 : 1;
-        if (operand_is_massive) {
-          return blaze::trans(
-              zernike_radial_projection_matrix<Basis::ZernikeB1>(m, target_n_r,
-                                                                 source_n_r));
+        if (is_p_projection) {
+          if (operand_is_massive) {
+            return blaze::trans(
+                zernike_radial_projection_matrix<Basis::ZernikeB1>(
+                    m, target_n_r, source_n_r));
+          }
+          return zernike_radial_projection_matrix<Basis::ZernikeB1>(
+              m, source_n_r, target_n_r);
         }
-        return zernike_radial_projection_matrix<Basis::ZernikeB1>(m, source_n_r,
-                                                                  target_n_r);
+        if (operand_is_massive) {
+          ERROR(
+              "Massive operands can't be projected from a ZernikeB1 dimension "
+              "to its children. Got source mesh "
+              << source_mesh << " and target mesh " << target_mesh);
+        }
+        if (is_lower_split and target_n_r < source_n_r) {
+          ERROR(
+              "The child of a ZernikeB1 dimension (LowerHalf) must have at "
+              "least as many points as its parent. Got source mesh "
+              << source_mesh << " and target mesh " << target_mesh);
+        }
+        return zernike_radial_split_matrix<Basis::ZernikeB1>(
+            m, source_n_r, target_mesh.slice_through(0), target_sizes[0]);
       }();
       std::array<SegmentSize, Dim - 1> other_source_sizes{};
       std::array<SegmentSize, Dim - 1> other_target_sizes{};
