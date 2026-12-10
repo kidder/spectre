@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <numbers>
 #include <numeric>
@@ -301,10 +302,8 @@ DataVector random_modal_data(const std::vector<Mode>& modes,
 
 // matrix * vector
 DataVector matrix_times_vector(const Matrix& matrix, const DataVector& vector) {
-  DataVector result(matrix.rows());
-  dgemv_('N', matrix.rows(), matrix.columns(), 1.0, matrix.data(),
-         matrix.spacing(), vector.data(), 1, 0.0, result.data(), 1);
-  return result;
+  return apply_matrices(std::array{std::cref(matrix)}, vector,
+                        Index<1>{matrix.columns()});
 }
 
 // View `data` as a matrix whose columns have fast_matrix.columns() values,
@@ -312,21 +311,9 @@ DataVector matrix_times_vector(const Matrix& matrix, const DataVector& vector) {
 DataVector apply_fast_and_slow_matrices(const Matrix& fast_matrix,
                                         const DataVector& data,
                                         const Matrix& slow_matrix) {
-  Matrix data_matrix(fast_matrix.columns(), slow_matrix.columns());
-  for (size_t j = 0; j < data_matrix.columns(); ++j) {
-    for (size_t i = 0; i < data_matrix.rows(); ++i) {
-      data_matrix(i, j) = data[i + data_matrix.rows() * j];
-    }
-  }
-  const Matrix result_matrix =
-      fast_matrix * data_matrix * blaze::trans(slow_matrix);
-  DataVector result(result_matrix.rows() * result_matrix.columns());
-  for (size_t j = 0; j < result_matrix.columns(); ++j) {
-    for (size_t i = 0; i < result_matrix.rows(); ++i) {
-      result[i + result_matrix.rows() * j] = result_matrix(i, j);
-    }
-  }
-  return result;
+  return apply_matrices(
+      std::array{std::cref(fast_matrix), std::cref(slow_matrix)}, data,
+      Index<2>{fast_matrix.columns(), slow_matrix.columns()});
 }
 
 // ---------------------------------------------------------------------------
@@ -767,15 +754,11 @@ class TensorProduct {
 // `data` with `radial_matrix`, leaving the other dimensions unchanged
 DataVector apply_radial_matrix(const Matrix& radial_matrix,
                                const DataVector& data) {
-  const size_t num_source_points = radial_matrix.columns();
-  const size_t num_target_points = radial_matrix.rows();
-  const size_t num_angular_points = data.size() / num_source_points;
-  // result (target points x angular points) = radial_matrix * data
-  DataVector result(num_target_points * num_angular_points);
-  dgemm_('N', 'N', num_target_points, num_angular_points, num_source_points,
-         1.0, radial_matrix.data(), radial_matrix.spacing(), data.data(),
-         num_source_points, 0.0, result.data(), num_target_points);
-  return result;
+  // An empty matrix is the identity
+  const Matrix identity{};
+  return apply_matrices(
+      std::array{std::cref(radial_matrix), std::cref(identity)}, data,
+      Index<2>{radial_matrix.columns(), data.size() / radial_matrix.columns()});
 }
 
 // Interpolation of the angular (slowest-varying) dimensions of `data`, with
@@ -784,13 +767,11 @@ DataVector apply_radial_matrix(const Matrix& radial_matrix,
 DataVector apply_angular_matrix(const Matrix& angular_matrix,
                                 const DataVector& data,
                                 const size_t num_radial_points) {
-  // result (num_radial_points x target points) = data * trans(angular_matrix)
-  DataVector result(num_radial_points * angular_matrix.rows());
-  dgemm_('N', 'T', num_radial_points, angular_matrix.rows(),
-         angular_matrix.columns(), 1.0, data.data(), num_radial_points,
-         angular_matrix.data(), angular_matrix.spacing(), 0.0, result.data(),
-         num_radial_points);
-  return result;
+  // An empty matrix is the identity
+  const Matrix identity{};
+  return apply_matrices(
+      std::array{std::cref(identity), std::cref(angular_matrix)}, data,
+      Index<2>{num_radial_points, angular_matrix.columns()});
 }
 
 // A real spherical harmonic Y_lm, see ylm::real_spherical_harmonic
@@ -2039,12 +2020,11 @@ void test_chebyshev_unweighted_integral(
 
 // Projecting a Variables holding several tensors (as the AMR projectors do)
 // gives the same result as projecting each tensor component on its own.
-template <typename Family, typename Generator>
-void test_variables(const Family& family,
-                    const gsl::not_null<Generator*> generator) {
-  INFO("Projection of Variables");
+template <typename VarsTags, typename Family, typename Generator>
+void test_variables_with_tags(const Family& family,
+                              const gsl::not_null<Generator*> generator) {
   constexpr size_t Dim = Family::dim;
-  using vars_tags = tmpl::list<ScalarVar, VectorVar<Dim>>;
+  using vars_tags = VarsTags;
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
   for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
     CAPTURE(source);
@@ -2080,6 +2060,24 @@ void test_variables(const Family& family,
                    1.e-14);
       }
     });
+  }
+}
+
+template <typename Family, typename Generator>
+void test_variables(const Family& family,
+                    const gsl::not_null<Generator*> generator) {
+  constexpr size_t Dim = Family::dim;
+  {
+    INFO("Projection of Variables starting with an even component");
+    test_variables_with_tags<tmpl::list<ScalarVar, VectorVar<Dim>>>(family,
+                                                                    generator);
+  }
+  {
+    // With a parity, the components then start with an empty run of even
+    // components (see compute_parity_list)
+    INFO("Projection of Variables starting with an odd component");
+    test_variables_with_tags<tmpl::list<VectorVar<Dim>, ScalarVar>>(family,
+                                                                    generator);
   }
 }
 

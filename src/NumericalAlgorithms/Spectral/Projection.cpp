@@ -101,7 +101,9 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
   }
   ASSERT(parent_mesh.extents(0) <= max_points and
              child_mesh.extents(0) <= max_points,
-         "Mesh has more points than supported by its quadrature.");
+         "Mesh has more points than supported by its quadrature (at most "
+             << max_points << "). Got parent: " << parent_mesh
+             << ", child: " << child_mesh);
 }
 }  // namespace
 
@@ -749,15 +751,19 @@ void project_zernike_b2_disks(const gsl::not_null<double*> result_data,
             : zernike_radial_projection_matrix<Basis::ZernikeB2>(m, source_n_r,
                                                                  target_n_r));
   }
+  const size_t source_points_per_disk = source_n_r * source_n_phi;
+  const size_t target_points_per_disk = target_n_r * target_n_phi;
+  const gsl::span<const double> source_span(source_data,
+                                            num_disks * source_points_per_disk);
+  const gsl::span<double> result_span(result_data.get(),
+                                      num_disks * target_points_per_disk);
   DataVector source_modes(source_n_r * num_angular_modes);
   DataVector target_modes(target_n_r * num_angular_modes);
   for (size_t disk = 0; disk < num_disks; ++disk) {
-    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     const double* const source_disk =
-        source_data + disk * source_n_r * source_n_phi;
+        source_span.subspan(disk * source_points_per_disk).data();
     double* const target_disk =
-        result_data.get() + disk * target_n_r * target_n_phi;
-    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        result_span.subspan(disk * target_points_per_disk).data();
     dgemm_('N', 'N', source_n_r, num_angular_modes, source_n_phi, 1.0,
            source_disk, source_n_r, angular_analysis.data(),
            angular_analysis.spacing(), 0.0, source_modes.data(), source_n_r);
@@ -822,24 +828,26 @@ void project_zernike_b3_balls(const gsl::not_null<double*> result_data,
   DataVector source_coefficients(ylm_source.spectral_size() * source_n_r);
   DataVector restricted_coefficients(ylm_target.spectral_size() * source_n_r);
   DataVector target_coefficients(ylm_target.spectral_size() * target_n_r);
+  const gsl::span<const double> source_span(
+      source_data, num_components * source_points_per_component);
+  const gsl::span<double> result_span(
+      result_data.get(), num_components * target_points_per_component);
   for (size_t component = 0; component < num_components; ++component) {
-    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-    const double* source_component =
-        source_data + component * source_points_per_component;
-    double* const result_component =
-        result_data.get() + component * target_points_per_component;
-    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    const gsl::span<const double> source_component = source_span.subspan(
+        component * source_points_per_component, source_points_per_component);
+    const gsl::span<double> result_component = result_span.subspan(
+        component * target_points_per_component, target_points_per_component);
+    const double* source_component_data = source_component.data();
     if (operand_is_massive) {
       for (size_t i = 0; i < source_points_per_component; ++i) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
         weighted_source[i] = source_component[i] / source_weights[i];
       }
-      source_component = weighted_source.data();
+      source_component_data = weighted_source.data();
     }
     // Angular transform at each radial point, and change of l_max
     ylm_source.phys_to_spec_all_offsets(
         make_not_null(source_coefficients.data()),
-        make_not_null(source_component), source_n_r);
+        make_not_null(source_component_data), source_n_r);
     ylm::Spherepack::prolong_or_restrict(
         make_not_null(&restricted_coefficients), source_coefficients,
         source_l_max, source_l_max, target_l_max, target_l_max, source_n_r);
@@ -858,11 +866,10 @@ void project_zernike_b3_balls(const gsl::not_null<double*> result_data,
       }
     }
     ylm_target.spec_to_phys_all_offsets(
-        make_not_null(result_component),
+        make_not_null(result_component.data()),
         make_not_null(target_coefficients.data()), target_n_r);
     if (operand_is_massive) {
       for (size_t i = 0; i < target_points_per_component; ++i) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
         result_component[i] *= target_weights[i];
       }
     }
