@@ -371,7 +371,9 @@ class TensorProduct {
       : bases_(bases), quadratures_(quadratures), parity_(parity) {
     ASSERT((bases_[0] == Basis::ZernikeB1) ==
                (parity_ == Parity::Even or parity_ == Parity::Odd),
-           "A parity is needed exactly for a ZernikeB1 first dimension.");
+           "A parity (Even or Odd) is needed exactly for a ZernikeB1 first "
+           "dimension. Got first basis "
+               << bases_[0] << " and parity " << parity_);
   }
 
   const std::array<Basis, Dim>& bases() const { return bases_; }

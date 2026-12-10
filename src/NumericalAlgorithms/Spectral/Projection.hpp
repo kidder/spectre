@@ -317,7 +317,8 @@ T project(const T& source, const Mesh<Dim>& source_mesh,
   if constexpr (tt::is_a_v<Variables, T>) {
     ASSERT(parity == Parity::Uninitialized,
            "Don't pass a parity when projecting a Variables: the parity of "
-           "each component is determined from its tensor indices.");
+           "each component is determined from its tensor indices. Got parity "
+               << parity);
     project(make_not_null(&result), source, source_mesh, target_mesh,
             source_sizes, target_sizes, operand_is_massive);
   } else {
