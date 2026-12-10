@@ -37,6 +37,7 @@
 #include "Utilities/Literals.hpp"
 #include "Utilities/MakeArray.hpp"
 #include "Utilities/RuntimeCache.hpp"
+#include "Utilities/StdHelpers.hpp"
 
 namespace Spectral {
 namespace {
@@ -900,6 +901,55 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
       source.size() / source_mesh.number_of_grid_points();
   result->destructive_resize(num_components *
                              target_mesh.number_of_grid_points());
+  // Handle ZernikeB3 balls (before spherical shells, so that projections
+  // between a ball and a shell are caught). The checks are ERRORs rather than
+  // ASSERTs because AMR can h-refine the radial dimension of a ball, which
+  // this projection doesn't support, and would otherwise silently give wrong
+  // values.
+  if constexpr (Dim == 3) {
+    if (source_mesh.basis(0) == Basis::ZernikeB3 or
+        target_mesh.basis(0) == Basis::ZernikeB3) {
+      if (source_mesh.basis(0) != Basis::ZernikeB3 or
+          target_mesh.basis(0) != Basis::ZernikeB3) {
+        ERROR(
+            "Both source and target meshes must be ZernikeB3 full-sphere "
+            "meshes, got source "
+            << source_mesh << " and target " << target_mesh);
+      }
+      if (source_sizes != make_array<Dim>(SegmentSize::Full) or
+          target_sizes != make_array<Dim>(SegmentSize::Full)) {
+        using ::operator<<;
+        ERROR(
+            "h-refinement of ZernikeB3 balls is not supported, so the segment "
+            "sizes must be Full. Got source sizes "
+            << source_sizes << " and target sizes " << target_sizes
+            << " for source mesh " << source_mesh << " and target mesh "
+            << target_mesh);
+      }
+      ASSERT(source_mesh.extents(1) == 2 * source_mesh.extents(0) - 1 and
+                 source_mesh.extents(2) == 2 * source_mesh.extents(1) - 1 and
+                 target_mesh.extents(1) == 2 * target_mesh.extents(0) - 1 and
+                 target_mesh.extents(2) == 2 * target_mesh.extents(1) - 1,
+             "ZernikeB3 projection assumes (N_r, 2 N_r - 1, 4 N_r - 3) "
+             "points, got source "
+                 << source_mesh << " and target " << target_mesh);
+      if (source_mesh == target_mesh) {
+        *result = source;
+        return;
+      }
+      if constexpr (std::is_same_v<VectorType, DataVector>) {
+        project_zernike_b3_balls(make_not_null(result->data()), source.data(),
+                                 num_components, source_mesh.extents(0),
+                                 target_mesh.extents(0), operand_is_massive);
+        return;
+      } else {
+        ERROR(
+            "Projecting ZernikeB3 balls is only supported for real data. "
+            "Got source mesh "
+            << source_mesh << " and target mesh " << target_mesh);
+      }
+    }
+  }
   // Handle spherical shells. This is only supported for real data because the
   // Spherepack angular transforms operate on `double`.
   if constexpr (std::is_same_v<VectorType, DataVector> and
@@ -961,56 +1011,33 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
       return;
     }
   }
-  // Handle ZernikeB3 balls
-  if constexpr (Dim == 3) {
-    if (source_mesh.basis(0) == Basis::ZernikeB3) {
-      ASSERT(target_mesh.basis(0) == Basis::ZernikeB3,
-             "Both source and target meshes must be ZernikeB3 full-sphere "
-             "meshes, got source "
-                 << source_mesh << " and target " << target_mesh);
-      ASSERT(source_sizes == make_array<Dim>(SegmentSize::Full) and
-                 target_sizes == make_array<Dim>(SegmentSize::Full),
-             "ZernikeB3 balls don't support h-refinement, so the segment "
-             "sizes must be Full.");
-      ASSERT(source_mesh.extents(1) == 2 * source_mesh.extents(0) - 1 and
-                 source_mesh.extents(2) == 2 * source_mesh.extents(1) - 1 and
-                 target_mesh.extents(1) == 2 * target_mesh.extents(0) - 1 and
-                 target_mesh.extents(2) == 2 * target_mesh.extents(1) - 1,
-             "ZernikeB3 projection assumes (N_r, 2 N_r - 1, 4 N_r - 3) "
-             "points, got source "
-                 << source_mesh << " and target " << target_mesh);
-      if (source_mesh == target_mesh) {
-        *result = source;
-        return;
-      }
-      if constexpr (std::is_same_v<VectorType, DataVector>) {
-        project_zernike_b3_balls(make_not_null(result->data()), source.data(),
-                                 num_components, source_mesh.extents(0),
-                                 target_mesh.extents(0), operand_is_massive);
-        return;
-      } else {
-        ERROR(
-            "Projecting ZernikeB3 balls is only supported for real data. "
-            "Got source mesh "
-            << source_mesh << " and target mesh " << target_mesh);
-      }
-    }
-  }
   // Handle ZernikeB2 disks and full cylinders whose radial extent changes. The
   // tensor-product projection handles changes of the other extents.
   if constexpr (Dim == 2 or Dim == 3) {
     if (is_zernike_b2_disk(source_mesh) and
         source_mesh.extents(0) != target_mesh.extents(0)) {
-      ASSERT(is_zernike_b2_disk(target_mesh),
-             "Both source and target meshes must be ZernikeB2 disk or "
-             "full-cylinder meshes, got source "
-                 << source_mesh << " and target " << target_mesh);
-      ASSERT(source_sizes[0] == SegmentSize::Full and
-                 source_sizes[1] == SegmentSize::Full and
-                 target_sizes[0] == SegmentSize::Full and
-                 target_sizes[1] == SegmentSize::Full,
-             "ZernikeB2 disks don't support h-refinement, so the segment "
-             "sizes of the disk dimensions must be Full.");
+      // ERRORs rather than ASSERTs, because AMR can h-refine the radial
+      // dimension of a disk, which this projection doesn't support, and would
+      // otherwise silently give wrong values
+      if (not is_zernike_b2_disk(target_mesh)) {
+        ERROR(
+            "Both source and target meshes must be ZernikeB2 disk or "
+            "full-cylinder meshes, got source "
+            << source_mesh << " and target " << target_mesh);
+      }
+      if (source_sizes[0] != SegmentSize::Full or
+          source_sizes[1] != SegmentSize::Full or
+          target_sizes[0] != SegmentSize::Full or
+          target_sizes[1] != SegmentSize::Full) {
+        using ::operator<<;
+        ERROR(
+            "h-refinement of the disk dimensions of a ZernikeB2 disk or full "
+            "cylinder is not supported, so their segment sizes must be Full. "
+            "Got source sizes "
+            << source_sizes << " and target sizes " << target_sizes
+            << " for source mesh " << source_mesh << " and target mesh "
+            << target_mesh);
+      }
       if constexpr (std::is_same_v<VectorType, DataVector>) {
         // In 3D, project the third dimension first (unless its mesh and
         // segment size don't change), then each disk
@@ -1053,35 +1080,44 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
   if constexpr (Dim == 3) {
     if (source_mesh.basis(0) == Basis::ZernikeB1 or
         target_mesh.basis(0) == Basis::ZernikeB1) {
-      ASSERT(source_mesh.basis(0) == Basis::ZernikeB1 and
-                 target_mesh.basis(0) == Basis::ZernikeB1 and
-                 source_mesh.quadrature(0) == Quadrature::GaussRadauUpper and
-                 target_mesh.quadrature(0) == Quadrature::GaussRadauUpper,
-             "Projection between a ZernikeB1 and another first dimension is "
-             "not supported. Got source "
-                 << source_mesh << " and target " << target_mesh);
-      ASSERT(source_sizes[0] == SegmentSize::Full and
-                 target_sizes[0] == SegmentSize::Full,
-             "h-refinement of a ZernikeB1 dimension is not supported, so its "
-             "segment sizes must be Full.");
-      // An ERROR rather than an ASSERT, because projecting with the wrong
-      // parity silently gives wrong values
-      if (parity != Parity::Even and parity != Parity::Odd) {
+      // ERRORs rather than ASSERTs, because AMR can h-refine a ZernikeB1
+      // dimension, which this projection doesn't support, and projecting with
+      // the wrong parity would otherwise silently give wrong values
+      if (source_mesh.basis(0) != Basis::ZernikeB1 or
+          target_mesh.basis(0) != Basis::ZernikeB1 or
+          source_mesh.quadrature(0) != Quadrature::GaussRadauUpper or
+          target_mesh.quadrature(0) != Quadrature::GaussRadauUpper) {
         ERROR(
-            "The parity of the data must be Even or Odd to project a "
-            "ZernikeB1 dimension, got "
-            << parity << ". Source mesh " << source_mesh << ", target mesh "
+            "Projection between a ZernikeB1 and another first dimension is "
+            "not supported. Got source "
+            << source_mesh << " and target " << target_mesh);
+      }
+      if (source_sizes[0] != SegmentSize::Full or
+          target_sizes[0] != SegmentSize::Full) {
+        ERROR(
+            "h-refinement of a ZernikeB1 dimension is not supported, so its "
+            "segment sizes must be Full. Got source size "
+            << source_sizes[0] << " and target size " << target_sizes[0]
+            << " for source mesh " << source_mesh << " and target mesh "
             << target_mesh);
       }
-      const size_t m = parity == Parity::Even ? 0 : 1;
       const size_t source_n_r = source_mesh.extents(0);
       const size_t target_n_r = target_mesh.extents(0);
       // For massive operands, transpose the projection from the target to the
-      // source (an empty matrix is the identity)
+      // source (an empty matrix is the identity). The parity is needed only
+      // if the ZernikeB1 extent changes.
       const Matrix radial_matrix = [&]() -> Matrix {
         if (source_n_r == target_n_r) {
           return Matrix{};
         }
+        if (parity != Parity::Even and parity != Parity::Odd) {
+          ERROR(
+              "The parity of the data must be Even or Odd to change the "
+              "extent of a ZernikeB1 dimension, got "
+              << parity << ". Source mesh " << source_mesh << ", target mesh "
+              << target_mesh);
+        }
+        const size_t m = parity == Parity::Even ? 0 : 1;
         if (operand_is_massive) {
           return blaze::trans(
               zernike_radial_projection_matrix<Basis::ZernikeB1>(m, target_n_r,

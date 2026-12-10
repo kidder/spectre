@@ -230,11 +230,15 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  *   Zernike modes \f$R_n^m\f$, with \f$m = 0\f$ for even and \f$m = 1\f$
  *   for odd data (in \f$x\f$), keeps the modes both meshes represent, and
  *   transforms back. The other dimensions use the per-dimension projection
- *   matrices. The data's `parity` must be `Even` or `Odd`, so all components
- *   of `source` must have the same parity. The `Variables` overload determines
- *   the parity of each component from its tensor indices (see
- *   compute_parity_list()). The ZernikeB1 dimension cannot be h-refined, so its
- *   segment sizes must be `Full`.
+ *   matrices. If the ZernikeB1 extent changes, the data's `parity` must be
+ *   `Even` or `Odd`, so all components of `source` must have the same parity.
+ *   The `Variables` overload determines the parity of each component from its
+ *   tensor indices (see compute_parity_list()). The ZernikeB1 dimension cannot
+ *   be h-refined, so its segment sizes must be `Full`.
+ *
+ * Unsupported h-refinement of a ZernikeB1, ZernikeB2 or ZernikeB3 radial
+ * dimension is an `ERROR` (not only an `ASSERT`), because it would otherwise
+ * silently give wrong values.
  *
  * `source_sizes` and `target_sizes` carry h-refinement information (which
  * portion of an element the source/target cover); pass `Full` in every

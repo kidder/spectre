@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "DataStructures/ApplyMatrices.hpp"
@@ -26,6 +27,7 @@
 #include "NumericalAlgorithms/Spectral/Limits.hpp"
 #include "NumericalAlgorithms/Spectral/MaximumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Parity.hpp"
 #include "NumericalAlgorithms/Spectral/Projection.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
@@ -35,6 +37,7 @@
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/GetOutput.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/Literals.hpp"
 #include "Utilities/MakeArray.hpp"
 #include "Utilities/Math.hpp"
 #include "Utilities/TMPL.hpp"
@@ -1171,6 +1174,142 @@ void test_project_shell_asserts() {
       Catch::Matchers::ContainsSubstring("angular h-refinement"));
 }
 #endif  // SPECTRE_DEBUG
+
+// A ZernikeB1 radial dimension needs the parity of the data only if its extent
+// changes. Otherwise the projection is the tensor-product projection of the
+// other dimensions, as for a Legendre radial dimension.
+void test_project_zernike_b1_without_parity() {
+  MAKE_GENERATOR(gen);
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const auto full = make_array<3>(SegmentSize::Full);
+  const auto zernike_b1_quadratures =
+      std::array{Quadrature::GaussRadauUpper, Quadrature::Gauss,
+                 Quadrature::AxialSymmetry};
+  const auto legendre_quadratures = std::array{
+      Quadrature::GaussLobatto, Quadrature::Gauss, Quadrature::AxialSymmetry};
+  // (source z extent, target z extent, operand_is_massive). Massive operands
+  // can only be restricted.
+  for (const auto& [source_extent, target_extent, operand_is_massive] :
+       {std::tuple{5_st, 7_st, false}, std::tuple{7_st, 5_st, false},
+        std::tuple{7_st, 5_st, true}}) {
+    CAPTURE(source_extent);
+    CAPTURE(target_extent);
+    CAPTURE(operand_is_massive);
+    const Mesh<3> source{{{4, source_extent, 1}},
+                         bases::cartoon_cylinder_inner<>,
+                         zernike_b1_quadratures};
+    const Mesh<3> target{{{4, target_extent, 1}},
+                         bases::cartoon_cylinder_inner<>,
+                         zernike_b1_quadratures};
+    DataVector data(source.number_of_grid_points());
+    fill_with_random_values(make_not_null(&data), make_not_null(&gen),
+                            make_not_null(&dist));
+    // The same projection with a Legendre radial dimension
+    const DataVector expected =
+        Spectral::project(data,
+                          Mesh<3>{{{4, source_extent, 1}},
+                                  bases::cartoon_cylinder<>,
+                                  legendre_quadratures},
+                          Mesh<3>{{{4, target_extent, 1}},
+                                  bases::cartoon_cylinder<>,
+                                  legendre_quadratures},
+                          full, full, operand_is_massive);
+    for (const auto parity :
+         {Parity::Uninitialized, Parity::Even, Parity::Odd}) {
+      CAPTURE(parity);
+      CHECK_ITERABLE_APPROX(Spectral::project(data, source, target, full, full,
+                                              operand_is_massive, parity),
+                            expected);
+    }
+  }
+}
+
+// Projections that aren't supported for meshes with a Zernike radial dimension
+// are ERRORs (also in release builds), because they would otherwise silently
+// give wrong values. AMR can h-refine these radial dimensions.
+void test_project_zernike_errors() {
+  const auto full_2d = make_array<2>(SegmentSize::Full);
+  const auto full_3d = make_array<3>(SegmentSize::Full);
+  {
+    INFO("ZernikeB1");
+    const auto zernike_b1_quadratures =
+        std::array{Quadrature::GaussRadauUpper, Quadrature::Gauss,
+                   Quadrature::AxialSymmetry};
+    const Mesh<3> source{
+        {{4, 5, 1}}, bases::cartoon_cylinder_inner<>, zernike_b1_quadratures};
+    const Mesh<3> target{
+        {{5, 5, 1}}, bases::cartoon_cylinder_inner<>, zernike_b1_quadratures};
+    const DataVector data(source.number_of_grid_points(), 1.0);
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, target, full_3d, full_3d),
+        Catch::Matchers::ContainsSubstring("must be Even or Odd"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, source,
+                          std::array{SegmentSize::LowerHalf, SegmentSize::Full,
+                                     SegmentSize::Full},
+                          full_3d, false, Parity::Even),
+        Catch::Matchers::ContainsSubstring(
+            "h-refinement of a ZernikeB1 dimension is not supported"));
+    // The upper child of an h-refined ZernikeB1 element has a Legendre
+    // radial dimension
+    const Mesh<3> upper_child{{{4, 5, 1}},
+                              bases::cartoon_cylinder<>,
+                              {{Quadrature::GaussLobatto, Quadrature::Gauss,
+                                Quadrature::AxialSymmetry}}};
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, upper_child, full_3d,
+                          std::array{SegmentSize::UpperHalf, SegmentSize::Full,
+                                     SegmentSize::Full},
+                          false, Parity::Even),
+        Catch::Matchers::ContainsSubstring(
+            "Projection between a ZernikeB1 and another first dimension"));
+  }
+  {
+    INFO("ZernikeB2");
+    const Mesh<2> source{{{3, 5}}, bases::disk, quadratures::disk};
+    const Mesh<2> target{{{4, 5}}, bases::disk, quadratures::disk};
+    const DataVector data(source.number_of_grid_points(), 1.0);
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, target,
+                          std::array{SegmentSize::LowerHalf, SegmentSize::Full},
+                          full_2d),
+        Catch::Matchers::ContainsSubstring(
+            "h-refinement of the disk dimensions"));
+    const Mesh<2> annulus{{{4, 5}}, bases::annulus<>, quadratures::annulus<>};
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, annulus, full_2d, full_2d),
+        Catch::Matchers::ContainsSubstring(
+            "must be ZernikeB2 disk or full-cylinder meshes"));
+  }
+  {
+    INFO("ZernikeB3");
+    const Mesh<3> ball{
+        {{3, 5, 9}}, bases::full_sphere, quadratures::full_sphere};
+    const Mesh<3> shell{
+        {{3, 5, 9}}, bases::spherical_shell<>, quadratures::spherical_shell<>};
+    const DataVector data(ball.number_of_grid_points(), 1.0);
+    CHECK_THROWS_WITH(
+        Spectral::project(data, ball, ball,
+                          std::array{SegmentSize::LowerHalf, SegmentSize::Full,
+                                     SegmentSize::Full},
+                          full_3d),
+        Catch::Matchers::ContainsSubstring(
+            "h-refinement of ZernikeB3 balls is not supported"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, ball, shell, full_3d,
+                          std::array{SegmentSize::UpperHalf, SegmentSize::Full,
+                                     SegmentSize::Full}),
+        Catch::Matchers::ContainsSubstring(
+            "must be ZernikeB3 full-sphere meshes"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, shell, ball,
+                          std::array{SegmentSize::UpperHalf, SegmentSize::Full,
+                                     SegmentSize::Full},
+                          full_3d),
+        Catch::Matchers::ContainsSubstring(
+            "must be ZernikeB3 full-sphere meshes"));
+  }
+}
 }  // namespace
 
 // [[TimeOut, 10]]
@@ -1208,6 +1347,8 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.Projection",
   test_project_shell();
   test_project_shell_2d();
   test_project_shell_massive();
+  test_project_zernike_b1_without_parity();
+  test_project_zernike_errors();
 #ifdef SPECTRE_DEBUG
   test_fourier_and_zernikeb2_asserts();
   test_project_shell_asserts();

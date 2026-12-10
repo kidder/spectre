@@ -15,6 +15,7 @@
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Parity.hpp"
 #include "NumericalAlgorithms/Spectral/Projection.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/GenerateInstantiations.hpp"
@@ -60,8 +61,10 @@ bool p_project_geometric_data(
     if (old_volume_mesh != new_volume_mesh) {
       const auto full = make_array<Dim>(Spectral::SegmentSize::Full);
       DataVector& det_inv_j = get(mortar_data->volume_det_inv_jacobian.value());
+      // The determinant is a scalar, so its parity is even (needed when
+      // projecting a ZernikeB1 dimension)
       det_inv_j = Spectral::project(det_inv_j, old_volume_mesh, new_volume_mesh,
-                                    full, full);
+                                    full, full, false, Spectral::Parity::Even);
       mortar_data->volume_mesh = new_volume_mesh;
       changed = true;
     }
