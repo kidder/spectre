@@ -29,8 +29,9 @@
 namespace amr::projectors {
 namespace Tensors_detail {
 // The parity (in x) of each component of a tensor of type `TensorType`, which
-// Spectral::project needs for meshes with a ZernikeB1 first dimension (which
-// are 3D, see Spectral::bases::cartoon_sphere_inner) and ignores otherwise
+// Spectral::project needs for meshes with a ZernikeB1 first dimension (volume
+// meshes with one are 3D, see Spectral::bases::cartoon_sphere_inner) and
+// ignores otherwise
 template <size_t Dim, typename TensorType>
 std::array<Spectral::Parity, TensorType::size()> component_parities() {
   if constexpr (Dim == 3) {

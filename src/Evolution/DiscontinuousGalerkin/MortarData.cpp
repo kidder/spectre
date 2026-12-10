@@ -44,12 +44,15 @@ bool p_project_geometric_data(
       const auto& old_face_mesh = mortar_data->face_mesh.value();
       if (old_face_mesh != new_face_mesh) {
         const auto full = make_array<Dim - 1>(Spectral::SegmentSize::Full);
+        // The normal magnitude and the determinant are scalars, so their
+        // parity is even (needed when projecting a ZernikeB1 dimension)
         DataVector& n = get(mortar_data->face_normal_magnitude.value());
-        n = Spectral::project(n, old_face_mesh, new_face_mesh, full, full);
+        n = Spectral::project(n, old_face_mesh, new_face_mesh, full, full,
+                              false, Spectral::Parity::Even);
         if (mortar_data->face_det_jacobian.has_value()) {
           DataVector& det_j = get(mortar_data->face_det_jacobian.value());
           det_j = Spectral::project(det_j, old_face_mesh, new_face_mesh, full,
-                                    full);
+                                    full, false, Spectral::Parity::Even);
         }
         mortar_data->face_mesh = new_face_mesh;
         changed = true;

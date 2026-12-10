@@ -1224,6 +1224,87 @@ void test_project_zernike_b1_without_parity() {
   }
 }
 
+// Tags for the test of a 2D ZernikeB1 face mesh. The vector's x component is
+// odd, the scalar and the other components even.
+struct FaceScalar : db::SimpleTag {
+  using type = Scalar<DataVector>;
+};
+struct FaceVector : db::SimpleTag {
+  using type = tnsr::I<DataVector, 3>;
+};
+
+// The face and mortar meshes of bases::cartoon_cylinder_inner elements are 2D
+// with a ZernikeB1 first dimension. Their projection is the 3D projection of
+// the same data on a mesh with a single point in the added dimension.
+void test_project_zernike_b1_face() {
+  MAKE_GENERATOR(gen);
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const auto full_2d = make_array<2>(SegmentSize::Full);
+  const auto full_3d = make_array<3>(SegmentSize::Full);
+  const auto face_mesh = [](const size_t num_radial_points) {
+    return Mesh<2>{{{num_radial_points, 1}},
+                   {{Basis::ZernikeB1, Basis::Cartoon}},
+                   {{Quadrature::GaussRadauUpper, Quadrature::AxialSymmetry}}};
+  };
+  const auto volume_mesh = [](const size_t num_radial_points) {
+    return Mesh<3>{{{num_radial_points, 1, 1}},
+                   bases::cartoon_cylinder_inner<>,
+                   {{Quadrature::GaussRadauUpper, Quadrature::Gauss,
+                     Quadrature::AxialSymmetry}}};
+  };
+  // (source radial extent, target radial extent, operand_is_massive).
+  // Massive operands can only be restricted.
+  for (const auto& [source_extent, target_extent, operand_is_massive] :
+       {std::tuple{4_st, 6_st, false}, std::tuple{6_st, 4_st, false},
+        std::tuple{6_st, 4_st, true}}) {
+    CAPTURE(source_extent);
+    CAPTURE(target_extent);
+    CAPTURE(operand_is_massive);
+    const Mesh<2> source = face_mesh(source_extent);
+    const Mesh<2> target = face_mesh(target_extent);
+    DataVector data(source.number_of_grid_points());
+    fill_with_random_values(make_not_null(&data), make_not_null(&gen),
+                            make_not_null(&dist));
+    for (const auto parity : {Parity::Even, Parity::Odd}) {
+      CAPTURE(parity);
+      CHECK_ITERABLE_APPROX(
+          Spectral::project(data, source, target, full_2d, full_2d,
+                            operand_is_massive, parity),
+          Spectral::project(data, volume_mesh(source_extent),
+                            volume_mesh(target_extent), full_3d, full_3d,
+                            operand_is_massive, parity));
+    }
+    // The Variables overload (used for mortars) projects each component with
+    // its parity. The first component is odd.
+    using tags = tmpl::list<FaceVector, FaceScalar>;
+    Variables<tags> vars(source.number_of_grid_points());
+    fill_with_random_values(make_not_null(&vars), make_not_null(&gen),
+                            make_not_null(&dist));
+    const auto projected_vars = Spectral::project(vars, source, target, full_2d,
+                                                  full_2d, operand_is_massive);
+    const auto check_component = [&](const DataVector& projected,
+                                     const DataVector& component,
+                                     const Parity parity) {
+      CAPTURE(parity);
+      CHECK_ITERABLE_APPROX(
+          projected, Spectral::project(component, source, target, full_2d,
+                                       full_2d, operand_is_massive, parity));
+    };
+    check_component(get<0>(get<FaceVector>(projected_vars)),
+                    get<0>(get<FaceVector>(vars)), Parity::Odd);
+    for (size_t i = 1; i < 3; ++i) {
+      check_component(get<FaceVector>(projected_vars).get(i),
+                      get<FaceVector>(vars).get(i), Parity::Even);
+    }
+    check_component(get(get<FaceScalar>(projected_vars)),
+                    get(get<FaceScalar>(vars)), Parity::Even);
+  }
+  // The data must have a parity if the ZernikeB1 extent changes
+  CHECK_THROWS_WITH(Spectral::project(DataVector(4, 1.0), face_mesh(4),
+                                      face_mesh(6), full_2d, full_2d),
+                    Catch::Matchers::ContainsSubstring("must be Even or Odd"));
+}
+
 // Projections that aren't supported for meshes with a Zernike radial dimension
 // are ERRORs (also in release builds), because they would otherwise silently
 // give wrong values. AMR can h-refine these radial dimensions.
@@ -1280,6 +1361,38 @@ void test_project_zernike_errors() {
         Spectral::project(data, source, annulus, full_2d, full_2d),
         Catch::Matchers::ContainsSubstring(
             "must be ZernikeB2 disk or full-cylinder meshes"));
+    // Radial h-refinement keeps the extents: the lower child is a disk and
+    // the upper child an annulus
+    const Mesh<2> upper_child{
+        {{3, 5}}, bases::annulus<>, quadratures::annulus<>};
+    CHECK_THROWS_WITH(Spectral::project(data, source, source, full_2d,
+                                        std::array{SegmentSize::LowerHalf,
+                                                   SegmentSize::Full}),
+                      Catch::Matchers::ContainsSubstring(
+                          "h-refinement of the disk dimensions"));
+    CHECK_THROWS_WITH(Spectral::project(data, source, upper_child, full_2d,
+                                        std::array{SegmentSize::UpperHalf,
+                                                   SegmentSize::Full}),
+                      Catch::Matchers::ContainsSubstring(
+                          "must be ZernikeB2 disk or full-cylinder meshes"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, upper_child, source,
+                          std::array{SegmentSize::UpperHalf, SegmentSize::Full},
+                          full_2d),
+        Catch::Matchers::ContainsSubstring(
+            "must be ZernikeB2 disk or full-cylinder meshes"));
+    {
+      INFO("Full cylinder");
+      const Mesh<3> cylinder{
+          {{3, 5, 4}}, bases::full_cylinder<>, quadratures::full_cylinder<>};
+      const DataVector cylinder_data(cylinder.number_of_grid_points(), 1.0);
+      CHECK_THROWS_WITH(
+          Spectral::project(cylinder_data, cylinder, cylinder, full_3d,
+                            std::array{SegmentSize::LowerHalf,
+                                       SegmentSize::Full, SegmentSize::Full}),
+          Catch::Matchers::ContainsSubstring(
+              "h-refinement of the disk dimensions"));
+    }
   }
   {
     INFO("ZernikeB3");
@@ -1348,6 +1461,7 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.Projection",
   test_project_shell_2d();
   test_project_shell_massive();
   test_project_zernike_b1_without_parity();
+  test_project_zernike_b1_face();
   test_project_zernike_errors();
 #ifdef SPECTRE_DEBUG
   test_fourier_and_zernikeb2_asserts();

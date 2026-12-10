@@ -1018,15 +1018,16 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
       return;
     }
   }
-  // Handle ZernikeB2 disks and full cylinders whose radial extent changes. The
+  // Handle ZernikeB2 disks and full cylinders. If the radial extent changes,
+  // project each disk with project_zernike_b2_disks. Otherwise the
   // tensor-product projection handles changes of the other extents.
   if constexpr (Dim == 2 or Dim == 3) {
-    if (is_zernike_b2_disk(source_mesh) and
-        source_mesh.extents(0) != target_mesh.extents(0)) {
+    if (is_zernike_b2_disk(source_mesh) or is_zernike_b2_disk(target_mesh)) {
       // ERRORs rather than ASSERTs, because AMR can h-refine the radial
-      // dimension of a disk, which this projection doesn't support, and would
-      // otherwise silently give wrong values
-      if (not is_zernike_b2_disk(target_mesh)) {
+      // dimension of a disk (keeping the extents), which this projection
+      // doesn't support, and would otherwise silently give wrong values
+      if (not is_zernike_b2_disk(source_mesh) or
+          not is_zernike_b2_disk(target_mesh)) {
         ERROR(
             "Both source and target meshes must be ZernikeB2 disk or "
             "full-cylinder meshes, got source "
@@ -1045,6 +1046,9 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
             << " for source mesh " << source_mesh << " and target mesh "
             << target_mesh);
       }
+    }
+    if (is_zernike_b2_disk(source_mesh) and
+        source_mesh.extents(0) != target_mesh.extents(0)) {
       if constexpr (std::is_same_v<VectorType, DataVector>) {
         // In 3D, project the third dimension first (unless its mesh and
         // segment size don't change), then each disk
@@ -1082,9 +1086,9 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
     }
   }
   // Handle a ZernikeB1 radial dimension (bases::cartoon_sphere_inner and
-  // bases::cartoon_cylinder_inner), whose projection depends on the parity of
-  // the data
-  if constexpr (Dim == 3) {
+  // bases::cartoon_cylinder_inner, and the 2D face and mortar meshes of
+  // the latter), whose projection depends on the parity of the data
+  if constexpr (Dim == 2 or Dim == 3) {
     if (source_mesh.basis(0) == Basis::ZernikeB1 or
         target_mesh.basis(0) == Basis::ZernikeB1) {
       // ERRORs rather than ASSERTs, because AMR can h-refine a ZernikeB1
@@ -1133,15 +1137,27 @@ void project(const gsl::not_null<VectorType*> result, const VectorType& source,
         return zernike_radial_projection_matrix<Basis::ZernikeB1>(m, source_n_r,
                                                                   target_n_r);
       }();
+      std::array<SegmentSize, Dim - 1> other_source_sizes{};
+      std::array<SegmentSize, Dim - 1> other_target_sizes{};
+      for (size_t d = 1; d < Dim; ++d) {
+        gsl::at(other_source_sizes, d - 1) = gsl::at(source_sizes, d);
+        gsl::at(other_target_sizes, d - 1) = gsl::at(target_sizes, d);
+      }
       const auto other_matrices = projection_matrices(
           source_mesh.slice_away(0), target_mesh.slice_away(0),
-          {{source_sizes[1], source_sizes[2]}},
-          {{target_sizes[1], target_sizes[2]}}, operand_is_massive);
-      apply_matrices(
-          result,
-          std::array<std::reference_wrapper<const Matrix>, 3>{
-              {std::cref(radial_matrix), other_matrices[0], other_matrices[1]}},
-          source, source_mesh.extents());
+          other_source_sizes, other_target_sizes, operand_is_massive);
+      if constexpr (Dim == 2) {
+        apply_matrices(result,
+                       std::array<std::reference_wrapper<const Matrix>, 2>{
+                           {std::cref(radial_matrix), other_matrices[0]}},
+                       source, source_mesh.extents());
+      } else {
+        apply_matrices(result,
+                       std::array<std::reference_wrapper<const Matrix>, 3>{
+                           {std::cref(radial_matrix), other_matrices[0],
+                            other_matrices[1]}},
+                       source, source_mesh.extents());
+      }
       return;
     }
   }

@@ -219,14 +219,16 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  * - For ZernikeB2 disk meshes (2D) and full-cylinder meshes (3D, a disk times
  *   a Legendre or Chebyshev dimension) whose radial extent changes, it
  *   projects each disk with project_zernike_b2_disks() (after projecting the
- *   third dimension with the 1D projection matrix). The disk dimensions cannot
- *   be h-refined, so their segment sizes must be `Full`. If only the angular
+ *   third dimension with the 1D projection matrix). If only the angular
  *   extent of the disk changes, the tensor-product projection is used: it
  *   agrees with project_zernike_b2_disks() for functions represented on the
- *   disk, and keeps the radial values at each angular mode.
+ *   disk, and keeps the radial values at each angular mode. Both meshes must
+ *   be disks, and the disk dimensions cannot be h-refined, so their segment
+ *   sizes must be `Full`.
  * - For ZernikeB3 full-sphere (ball) meshes it uses project_zernike_b3_balls().
  * - For meshes whose first dimension is ZernikeB1 (bases::cartoon_sphere_inner
- *   and bases::cartoon_cylinder_inner) it transforms that dimension to the
+ *   and bases::cartoon_cylinder_inner, and the 2D face and mortar meshes of
+ *   the latter) it transforms that dimension to the
  *   Zernike modes \f$R_n^m\f$, with \f$m = 0\f$ for even and \f$m = 1\f$
  *   for odd data (in \f$x\f$), keeps the modes both meshes represent, and
  *   transforms back. The other dimensions use the per-dimension projection
@@ -270,7 +272,9 @@ void project(const gsl::not_null<Variables<TagList>*> result,
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
   const VectorType source_view(const_cast<ValueType*>(source.data()),
                                source.size());
-  if constexpr (Dim == 3) {
+  // Volume meshes with a ZernikeB1 first dimension are 3D, and the face and
+  // mortar meshes of bases::cartoon_cylinder_inner are 2D
+  if constexpr (Dim == 2 or Dim == 3) {
     if (source_mesh.basis(0) == Basis::ZernikeB1 or
         target_mesh.basis(0) == Basis::ZernikeB1) {
       // Project each run of consecutive components with the same parity
