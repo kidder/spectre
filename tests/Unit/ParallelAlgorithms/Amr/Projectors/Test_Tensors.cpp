@@ -4,9 +4,11 @@
 #include "Framework/TestingFramework.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -16,9 +18,11 @@
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
+#include "Domain/Amr/Flag.hpp"
 #include "Domain/Structure/DirectionMap.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/Neighbors.hpp"
+#include "Domain/Structure/Side.hpp"
 #include "Domain/Structure/Topology.hpp"
 #include "Domain/Tags.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
@@ -255,6 +259,15 @@ void test_nonuniform_join() {
                                get<Tag2<Dim>>(parent_data), custom_approx);
 }
 
+// A function of the radius r with the given parity: an even polynomial of
+// degree 4 or an odd polynomial of degree 3
+DataVector radial_function_with_parity(const DataVector& r,
+                                       const Spectral::Parity parity) {
+  return parity == Spectral::Parity::Even
+             ? f(DataVector{square(r)}, {{0.75, -1.75, 2.75}})
+             : DataVector{r * (0.5 - 1.5 * square(r))};
+}
+
 // A tensor on a mesh with a ZernikeB1 first dimension: components that are
 // even in x are even polynomials of degree 4 in the radius r and odd
 // components are odd polynomials of degree 3, which meshes with at least 3
@@ -269,9 +282,7 @@ TensorType make_tensor_with_parity(const Mesh<3>& mesh,
   TensorType result{mesh.number_of_grid_points()};
   for (size_t i = 0; i < result.size(); ++i) {
     result[i] = (tensor_scale + static_cast<double>(i)) *
-                (gsl::at(parities, i) == Spectral::Parity::Even
-                     ? f(DataVector{square(r)}, {{0.75, -1.75, 2.75}})
-                     : DataVector{r * (0.5 - 1.5 * square(r))});
+                radial_function_with_parity(r, gsl::at(parities, i));
   }
   return result;
 }
@@ -313,6 +324,158 @@ void test_p_refine_zernike_b1() {
         make_tensor_with_parity<typename Tag2<3>::type>(new_mesh, 8.0));
   }
 }
+
+// The logical coordinate of the parent covering the logical coordinate `x` of
+// a child on the `side` of the parent (or of the parent itself, if `side` is
+// nullopt)
+DataVector parent_coordinate(const DataVector& x,
+                             const std::optional<Side>& side) {
+  if (not side.has_value()) {
+    return x;
+  }
+  return 0.5 * x + (side.value() == Side::Lower ? -0.5 : 0.5);
+}
+
+// A tensor on a bases::cartoon_cylinder_inner mesh: each component is the
+// product of a function of the radius r with the parity of the component (see
+// make_tensor_with_parity) and a quadratic polynomial in the axial coordinate
+// y of the parent
+template <typename TensorType>
+TensorType make_cartoon_cylinder_tensor(const Mesh<3>& mesh,
+                                        const std::optional<Side>& side,
+                                        const double tensor_scale) {
+  const auto x = logical_coordinates(mesh);
+  const DataVector r = 0.5 * (get<0>(x) + 1.0);
+  const DataVector y_part =
+      f(parent_coordinate(get<1>(x), side), {{-0.25, 1.25, -2.25}});
+  constexpr auto parities = Spectral::make_component_parity_array<TensorType>();
+  TensorType result{mesh.number_of_grid_points()};
+  for (size_t i = 0; i < result.size(); ++i) {
+    result[i] = (tensor_scale + static_cast<double>(i)) *
+                radial_function_with_parity(r, gsl::at(parities, i)) * y_part;
+  }
+  return result;
+}
+
+// A tensor on a full-cylinder mesh: each component is the product of a
+// function on the disk (Zernike modes up to n = 2 and m = 2) and a quadratic
+// polynomial in the axial coordinate z of the parent
+template <typename TensorType>
+TensorType make_full_cylinder_tensor(const Mesh<3>& mesh,
+                                     const std::optional<Side>& side,
+                                     const double tensor_scale) {
+  const auto x = logical_coordinates(mesh);
+  const DataVector r = 0.5 * (get<0>(x) + 1.0);
+  const DataVector& phi = get<1>(x);
+  const DataVector disk_part = 0.5 - 1.25 * square(r) + 0.75 * r * cos(phi) +
+                               1.5 * square(r) * sin(2.0 * phi);
+  const DataVector z_part =
+      f(parent_coordinate(get<2>(x), side), {{0.125, -1.625, -2.875}});
+  TensorType result{mesh.number_of_grid_points()};
+  for (size_t i = 0; i < result.size(); ++i) {
+    result[i] = (tensor_scale + static_cast<double>(i)) * disk_part * z_part;
+  }
+  return result;
+}
+
+// Split the parent element with mesh `parent_mesh` in `split_dim`, with the
+// AMR `flags` (Split in `split_dim`, and p-refinement flags in the other
+// dimensions), and check that each child gets the tensors made by
+// `make_tensor` on its mesh
+template <typename MakeTensor>
+void check_split(const Mesh<3>& parent_mesh,
+                 const std::array<domain::Topology, 3>& topologies,
+                 const size_t split_dim, const std::array<amr::Flag, 3>& flags,
+                 const MakeTensor& make_tensor) {
+  CAPTURE(parent_mesh);
+  CAPTURE(flags);
+  const ElementId<3> parent_id{0};
+  using ElementData =
+      tuples::TaggedTuple<domain::Tags::Element<3>, domain::Tags::Mesh<3>, Tag0,
+                          Tag1<3>, Tag2<3>>;
+  const ElementData parent_data{
+      Element<3>{parent_id, {}, topologies}, parent_mesh,
+      make_tensor(parent_mesh, std::nullopt, 1.0, Tag0{}),
+      make_tensor(parent_mesh, std::nullopt, 4.0, Tag1<3>{}),
+      make_tensor(parent_mesh, std::nullopt, 8.0, Tag2<3>{})};
+  for (const auto side : {Side::Lower, Side::Upper}) {
+    CAPTURE(side);
+    const auto child_id = parent_id.id_of_child(split_dim, side);
+    const auto child_mesh =
+        amr::projectors::child_mesh(parent_mesh, child_id, flags, topologies);
+    CAPTURE(child_mesh);
+    auto box = db::create<
+        db::AddSimpleTags<domain::Tags::Mesh<3>, domain::Tags::Element<3>, Tag0,
+                          Tag1<3>, Tag2<3>>>(
+        child_mesh, Element<3>{child_id, {}, topologies}, typename Tag0::type{},
+        typename Tag1<3>::type{}, typename Tag2<3>::type{});
+    db::mutate_apply<
+        amr::projectors::ProjectTensors<3, tmpl::list<Tag0, Tag1<3>, Tag2<3>>>>(
+        make_not_null(&box), parent_data);
+    // The tensors have values up to about 100 and vanish at some points, where
+    // the projection leaves round-off errors of a few 1e-14
+    const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
+    CHECK_ITERABLE_CUSTOM_APPROX(db::get<Tag0>(box),
+                                 make_tensor(child_mesh, side, 1.0, Tag0{}),
+                                 custom_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(db::get<Tag1<3>>(box),
+                                 make_tensor(child_mesh, side, 4.0, Tag1<3>{}),
+                                 custom_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(db::get<Tag2<3>>(box),
+                                 make_tensor(child_mesh, side, 8.0, Tag2<3>{}),
+                                 custom_approx);
+  }
+}
+
+// Split a bases::cartoon_cylinder_inner element in the axial dimension y,
+// while the ZernikeB1 radial dimension keeps its extent or is p-refined or
+// p-coarsened. The projection of the radial dimension then depends on the
+// parity of each tensor component, and the projection of y on the half of the
+// parent each child covers.
+void test_split_cartoon_cylinder_inner() {
+  const auto make_tensor =
+      []<typename Tag>(const Mesh<3>& mesh, const std::optional<Side>& side,
+                       const double tensor_scale, Tag /*meta*/) {
+        return make_cartoon_cylinder_tensor<typename Tag::type>(mesh, side,
+                                                                tensor_scale);
+      };
+  const auto make_mesh = [](const size_t num_radial_points) {
+    return Mesh<3>{{{num_radial_points, 4, 1}},
+                   Spectral::bases::cartoon_cylinder_inner<>,
+                   Spectral::quadratures::cartoon_cylinder_inner<>};
+  };
+  for (const auto& [num_radial_points, radial_flag] :
+       {std::pair{3_st, amr::Flag::DoNothing},
+        std::pair{3_st, amr::Flag::IncreaseResolution},
+        std::pair{4_st, amr::Flag::DecreaseResolution}}) {
+    check_split(make_mesh(num_radial_points),
+                domain::topologies::cartoon_cylinder_inner, 1,
+                {{radial_flag, amr::Flag::Split, amr::Flag::DoNothing}},
+                make_tensor);
+  }
+}
+
+// Split a full-cylinder element in the axial dimension z, while the disk keeps
+// its extents or is p-refined or p-coarsened. If the radial extent of the disk
+// changes, z is projected (on the half of the parent each child covers) before
+// each disk.
+void test_split_full_cylinder() {
+  const auto make_tensor =
+      []<typename Tag>(const Mesh<3>& mesh, const std::optional<Side>& side,
+                       const double tensor_scale, Tag /*meta*/) {
+        return make_full_cylinder_tensor<typename Tag::type>(mesh, side,
+                                                             tensor_scale);
+      };
+  const Mesh<3> parent_mesh{{{3, 9, 4}},
+                            Spectral::bases::full_cylinder<>,
+                            Spectral::quadratures::full_cylinder<>};
+  for (const auto disk_flag :
+       {amr::Flag::DoNothing, amr::Flag::IncreaseResolution,
+        amr::Flag::DecreaseResolution}) {
+    check_split(parent_mesh, domain::topologies::full_cylinder, 2,
+                {{disk_flag, disk_flag, amr::Flag::Split}}, make_tensor);
+  }
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Amr.Projectors.Tensors", "[ParallelAlgorithms][Unit]") {
@@ -324,6 +487,8 @@ SPECTRE_TEST_CASE("Unit.Amr.Projectors.Tensors", "[ParallelAlgorithms][Unit]") {
   test_p_refine<2>();
   test_p_refine<3>();
   test_p_refine_zernike_b1();
+  test_split_cartoon_cylinder_inner();
+  test_split_full_cylinder();
   test_h_refine<1>();
   test_h_refine<2>();
   test_h_refine<3>();
