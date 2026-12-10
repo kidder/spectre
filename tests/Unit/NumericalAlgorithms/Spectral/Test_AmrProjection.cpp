@@ -56,7 +56,9 @@
 
 // Tests the p-projection (SegmentSize::Full in every dimension) used by AMR to
 // transfer data between meshes that share their bases and quadratures but
-// differ in their number of grid points.
+// differ in their number of grid points, and (in the test case
+// Unit.Numerical.Spectral.AmrProjection.Split) the projection from a parent
+// mesh to the children it is split into (h-refinement).
 //
 // The tests are written for a "family" of meshes, which provides the mesh
 // pairs to test, data that is representable on a mesh, the basis functions,
@@ -2498,6 +2500,494 @@ void test_zernike_b3(const gsl::not_null<Generator*> generator) {
   }
   test_family(FullSphere{}, generator);
 }
+
+// ---------------------------------------------------------------------------
+// h-refinement: splitting a parent into children
+// ---------------------------------------------------------------------------
+
+// The logical coordinates of the points of the child mesh `target` in its
+// parent: in a dimension that is split, the child with size LowerHalf
+// (UpperHalf) covers [-1, 0] ([0, 1]) of the parent
+template <size_t Dim>
+tnsr::I<DataVector, Dim, Frame::ElementLogical> parent_logical_coordinates(
+    const Mesh<Dim>& target, const std::array<SegmentSize, Dim>& target_sizes) {
+  auto result = logical_coordinates(target);
+  for (size_t d = 0; d < Dim; ++d) {
+    if (gsl::at(target_sizes, d) == SegmentSize::LowerHalf) {
+      result.get(d) = 0.5 * (result.get(d) - 1.0);
+    } else if (gsl::at(target_sizes, d) == SegmentSize::UpperHalf) {
+      result.get(d) = 0.5 * (result.get(d) + 1.0);
+    }
+  }
+  return result;
+}
+
+// The segment sizes of all the children that splitting a parent in some of the
+// dimensions `splittable_dims` (at least one) creates: LowerHalf or UpperHalf
+// in each split dimension and Full in the others
+template <size_t Dim>
+std::vector<std::array<SegmentSize, Dim>> all_child_sizes(
+    const std::vector<size_t>& splittable_dims) {
+  std::vector<std::array<SegmentSize, Dim>> result{};
+  size_t num_combinations = 1;
+  for (size_t i = 0; i < splittable_dims.size(); ++i) {
+    num_combinations *= 3;
+  }
+  // Each splittable dimension is Full (0), LowerHalf (1) or UpperHalf (2)
+  for (size_t combination = 1; combination < num_combinations; ++combination) {
+    auto sizes = make_array<Dim>(SegmentSize::Full);
+    size_t remainder = combination;
+    for (const size_t d : splittable_dims) {
+      gsl::at(sizes, d) = remainder % 3 == 0   ? SegmentSize::Full
+                          : remainder % 3 == 1 ? SegmentSize::LowerHalf
+                                               : SegmentSize::UpperHalf;
+      remainder /= 3;
+    }
+    result.push_back(sizes);
+  }
+  return result;
+}
+
+// All powers (a_0, ..., a_{K-1}) with a_0 + ... + a_{K-1} <= max_degree
+template <size_t K>
+std::vector<std::array<size_t, K>> powers_up_to_degree(
+    const size_t max_degree) {
+  std::vector<std::array<size_t, K>> result{};
+  for (IndexIterator<K> k(Index<K>(max_degree + 1)); k; ++k) {
+    size_t degree = 0;
+    for (size_t d = 0; d < K; ++d) {
+      degree += (*k)[d];
+    }
+    if (degree <= max_degree) {
+      result.push_back((*k).indices());
+    }
+  }
+  return result;
+}
+
+// Splitting the parent mesh `source` into the child mesh `target` (with
+// segment sizes `target_sizes`) projects the functions `function(mode, x)`,
+// where x are logical coordinates of the parent, exactly
+template <size_t Dim, typename Mode, typename F>
+void check_split_is_exact(const Mesh<Dim>& source, const Mesh<Dim>& target,
+                          const std::array<SegmentSize, Dim>& target_sizes,
+                          const std::vector<Mode>& modes, const F& function,
+                          const Parity parity = Parity::Uninitialized) {
+  CAPTURE(source);
+  CAPTURE(target);
+  CAPTURE(target_sizes);
+  CAPTURE(parity);
+  if (modes.empty()) {
+    return;
+  }
+  const auto x_source = logical_coordinates(source);
+  const auto x_target = parent_logical_coordinates(target, target_sizes);
+  const DataVector projected = Spectral::project(
+      stack(source.number_of_grid_points(), modes,
+            [&](const Mode& mode) { return function(mode, x_source); }),
+      source, target, make_array<Dim>(SegmentSize::Full), target_sizes, false,
+      parity);
+  check_stacked(
+      projected,
+      stack(target.number_of_grid_points(), modes,
+            [&](const Mode& mode) { return function(mode, x_target); }),
+      target.number_of_grid_points(), modes, 1.e-12);
+}
+
+// The Cartesian coordinates (with the radius r = (x + 1) / 2 for the logical
+// coordinate x in [-1, 1]) of points with polar coordinates (r, phi) or
+// spherical coordinates (r, theta, phi)
+std::array<DataVector, 2> disk_cartesian_coordinates(const DataVector& x,
+                                                     const DataVector& phi) {
+  const DataVector r = 0.5 * (x + 1.0);
+  return {{r * cos(phi), r * sin(phi)}};
+}
+
+std::array<DataVector, 3> ball_cartesian_coordinates(const DataVector& x,
+                                                     const DataVector& theta,
+                                                     const DataVector& phi) {
+  const DataVector r = 0.5 * (x + 1.0);
+  return {
+      {r * sin(theta) * cos(phi), r * sin(theta) * sin(phi), r * cos(theta)}};
+}
+
+// Splits of a tensor-product mesh in its Legendre or Chebyshev dimensions are
+// exact for the products of the monomials x^k with k < N (k smaller than the
+// extents of both meshes in a dimension that isn't split) and the Fourier
+// modes both meshes represent in Fourier dimensions. In the dimensions that
+// are split, the child has at least as many points as the parent. In the
+// others, it may have fewer.
+template <size_t Dim>
+void test_split_tensor_product(const std::array<Basis, Dim>& bases,
+                               const std::array<Quadrature, Dim>& quadratures) {
+  INFO("Split tensor product");
+  CAPTURE(bases);
+  CAPTURE(quadratures);
+  std::vector<size_t> splittable_dims{};
+  for (size_t d = 0; d < Dim; ++d) {
+    if (gsl::at(bases, d) == Basis::Legendre or
+        gsl::at(bases, d) == Basis::Chebyshev) {
+      splittable_dims.push_back(d);
+    }
+  }
+  const auto function = [&bases](const Index<Dim>& k, const auto& x) {
+    DataVector result(x.get(0).size(), 1.0);
+    for (size_t d = 0; d < Dim; ++d) {
+      if (gsl::at(bases, d) == Basis::Fourier) {
+        result *= compute_basis_function_value<Basis::Fourier>(k[d], x.get(d));
+      } else if (gsl::at(bases, d) != Basis::Cartoon) {
+        result *= pow(x.get(d), k[d]);
+      }
+    }
+    return result;
+  };
+  const auto min_extent = [&quadratures](const size_t d) -> size_t {
+    return gsl::at(quadratures, d) == Quadrature::GaussLobatto ? 2 : 1;
+  };
+  // In 1D test many extents, in higher dimensions a small and a medium one
+  std::vector<size_t> source_extents_1d{};
+  for (size_t extent = min_extent(0); extent <= (Dim == 1 ? 10 : 4);
+       extent += (Dim == 1 ? 1 : 4 - min_extent(0))) {
+    source_extents_1d.push_back(extent);
+  }
+  for (const size_t source_extent : source_extents_1d) {
+    std::array<size_t, Dim> source_extents{};
+    for (size_t d = 0; d < Dim; ++d) {
+      gsl::at(source_extents, d) =
+          gsl::at(bases, d) == Basis::Cartoon
+              ? 1
+              : (gsl::at(bases, d) == Basis::Fourier ? 5 : source_extent);
+    }
+    const Mesh<Dim> source{source_extents, bases, quadratures};
+    for (const auto& target_sizes : all_child_sizes<Dim>(splittable_dims)) {
+      // The extents of the child: the same, finer, or (in the dimensions that
+      // aren't split) coarser
+      for (const int variant : {0, 1, 2}) {
+        std::array<size_t, Dim> target_extents = source_extents;
+        Index<Dim> num_modes{};
+        for (size_t d = 0; d < Dim; ++d) {
+          size_t& extent = gsl::at(target_extents, d);
+          const size_t step = gsl::at(bases, d) == Basis::Fourier ? 2 : 1;
+          if (gsl::at(bases, d) == Basis::Cartoon) {
+          } else if (gsl::at(target_sizes, d) != SegmentSize::Full) {
+            extent += variant == 1 ? 2 : (variant == 2 ? 1 : 0);
+          } else if (variant == 1) {
+            extent += step;
+          } else if (variant == 2 and extent >= min_extent(d) + step) {
+            extent -= step;
+          }
+          num_modes[d] = gsl::at(target_sizes, d) == SegmentSize::Full
+                             ? std::min(extent, gsl::at(source_extents, d))
+                             : gsl::at(source_extents, d);
+        }
+        const Mesh<Dim> target{target_extents, bases, quadratures};
+        check_split_is_exact(source, target, target_sizes,
+                             multi_indices(num_modes), function);
+      }
+    }
+  }
+}
+
+template <Basis I1Basis>
+void test_split_tensor_products() {
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    test_split_tensor_product<1>({{I1Basis}}, {{quadrature}});
+    test_split_tensor_product<2>(make_array<2>(I1Basis),
+                                 make_array<2>(quadrature));
+    test_split_tensor_product<3>(make_array<3>(I1Basis),
+                                 make_array<3>(quadrature));
+    test_split_tensor_product<2>(bases::annulus<I1Basis>,
+                                 {{quadrature, Quadrature::Equiangular}});
+    test_split_tensor_product<3>(
+        bases::cylindrical_shell<I1Basis>,
+        {{quadrature, Quadrature::Equiangular, quadrature}});
+    test_split_tensor_product<3>(bases::cartoon_sphere<I1Basis>,
+                                 {{quadrature, Quadrature::SphericalSymmetry,
+                                   Quadrature::SphericalSymmetry}});
+    test_split_tensor_product<3>(
+        bases::cartoon_cylinder<I1Basis>,
+        {{quadrature, quadrature, Quadrature::AxialSymmetry}});
+  }
+}
+
+// Splits of a spherical shell in its radial dimension are exact for the
+// functions x^k n_x^a n_y^b n_z^c, with the radial logical coordinate x,
+// k < N, the unit radial vector n and a + b + c <= L, the smaller l_max of the
+// two meshes
+template <Basis I1Basis>
+void test_split_spherical_shell(const Quadrature radial_quadrature) {
+  INFO("Split spherical shell");
+  CAPTURE(I1Basis);
+  CAPTURE(radial_quadrature);
+  const auto mesh = [&radial_quadrature](const size_t n_r, const size_t l_max) {
+    return Mesh<3>{
+        {{n_r, l_max + 1, 2 * l_max + 1}},
+        bases::spherical_shell<I1Basis>,
+        {{radial_quadrature, Quadrature::Gauss, Quadrature::Equiangular}}};
+  };
+  const auto function = [](const std::array<size_t, 4>& k, const auto& x) {
+    const auto n = ball_cartesian_coordinates(DataVector(x.get(0).size(), 1.0),
+                                              x.get(1), x.get(2));
+    return DataVector{pow(x.get(0), k[0]) * pow(n[0], k[1]) * pow(n[1], k[2]) *
+                      pow(n[2], k[3])};
+  };
+  for (const auto& [n_r, l_max] :
+       std::array{std::pair{2_st, 2_st}, std::pair{4_st, 3_st}}) {
+    const Mesh<3> source = mesh(n_r, l_max);
+    for (const auto side : {SegmentSize::LowerHalf, SegmentSize::UpperHalf}) {
+      for (const size_t target_n_r : {n_r, n_r + 2}) {
+        for (const size_t target_l_max :
+             {std::max(l_max - 1, 2_st), l_max, l_max + 1}) {
+          std::vector<std::array<size_t, 4>> modes{};
+          for (const auto& angular_powers :
+               powers_up_to_degree<3>(std::min(l_max, target_l_max))) {
+            for (size_t k = 0; k < n_r; ++k) {
+              modes.push_back({{k, angular_powers[0], angular_powers[1],
+                                angular_powers[2]}});
+            }
+          }
+          check_split_is_exact(
+              source, mesh(target_n_r, target_l_max),
+              std::array{side, SegmentSize::Full, SegmentSize::Full}, modes,
+              function);
+        }
+      }
+    }
+  }
+}
+
+// Splits of a ZernikeB1 radial dimension (and, for
+// bases::cartoon_cylinder_inner, of the axial dimension y) are exact for the
+// functions r^p y^j, where r = (x + 1) / 2 is the radius and p has the parity
+// of the data and is at most the degree N represents: 2 N - 2 for even and
+// 2 N - 3 for odd data. The lower child has a ZernikeB1 radial dimension with
+// at least as many points, and the upper child a Legendre radial dimension
+// with at least 2 N - 1 points (as amr::projectors::child_mesh makes it).
+template <Basis I1Basis>
+void test_split_zernike_b1(const Quadrature quadrature) {
+  INFO("Split ZernikeB1");
+  CAPTURE(I1Basis);
+  CAPTURE(quadrature);
+  const auto function = [](const std::array<size_t, 2>& k, const auto& x) {
+    return DataVector{pow(0.5 * (x.get(0) + 1.0), k[0]) * pow(x.get(1), k[1])};
+  };
+  // The radial basis and the radial extents of the children for the parent
+  // extent n_r
+  const auto radial_children = [&quadrature](const SegmentSize size,
+                                             const size_t n_r)
+      -> std::vector<std::tuple<Basis, Quadrature, size_t>> {
+    if (size == SegmentSize::LowerHalf) {
+      return {{Basis::ZernikeB1, Quadrature::GaussRadauUpper, n_r},
+              {Basis::ZernikeB1, Quadrature::GaussRadauUpper, n_r + 1}};
+    } else if (size == SegmentSize::UpperHalf) {
+      return {{Basis::Legendre, quadrature, std::max(2 * n_r - 1, 2_st)},
+              {Basis::Legendre, quadrature, 2 * n_r + 1}};
+    }
+    return {{Basis::ZernikeB1, Quadrature::GaussRadauUpper, n_r},
+            {Basis::ZernikeB1, Quadrature::GaussRadauUpper, n_r + 1}};
+  };
+  for (const auto parity : {Parity::Even, Parity::Odd}) {
+    const size_t m = parity == Parity::Odd ? 1 : 0;
+    // The powers p = m, m + 2, ... <= 2 N - 2
+    const auto radial_powers = [&m](const size_t n_r) {
+      std::vector<size_t> result{};
+      for (size_t p = m; p + 2 <= 2 * n_r; p += 2) {
+        result.push_back(p);
+      }
+      return result;
+    };
+    for (const size_t n_r : {1_st, 2_st, 4_st}) {
+      {
+        INFO("Cartoon sphere");
+        const Mesh<3> source{{{n_r, 1, 1}},
+                             bases::cartoon_sphere_inner,
+                             quadratures::cartoon_sphere_inner};
+        for (const auto side :
+             {SegmentSize::LowerHalf, SegmentSize::UpperHalf}) {
+          for (const auto& [basis, radial_quadrature, extent] :
+               radial_children(side, n_r)) {
+            std::vector<std::array<size_t, 2>> modes{};
+            for (const size_t p : radial_powers(n_r)) {
+              modes.push_back({{p, 0}});
+            }
+            check_split_is_exact(
+                source,
+                Mesh<3>{{{extent, 1, 1}},
+                        {{basis, Basis::Cartoon, Basis::Cartoon}},
+                        {{radial_quadrature, Quadrature::SphericalSymmetry,
+                          Quadrature::SphericalSymmetry}}},
+                std::array{side, SegmentSize::Full, SegmentSize::Full}, modes,
+                function, parity);
+          }
+        }
+      }
+      {
+        INFO("Cartoon cylinder");
+        const size_t n_y = 3;
+        const Mesh<3> source{{{n_r, n_y, 1}},
+                             bases::cartoon_cylinder_inner<I1Basis>,
+                             {{Quadrature::GaussRadauUpper, quadrature,
+                               Quadrature::AxialSymmetry}}};
+        for (const auto& sizes : all_child_sizes<3>({0, 1})) {
+          for (const auto& [basis, radial_quadrature, extent] :
+               radial_children(sizes[0], n_r)) {
+            // y is split or p-refined (it keeps its extent if it is split)
+            for (const size_t target_n_y :
+                 sizes[1] == SegmentSize::Full
+                     ? std::vector<size_t>{n_y - 1, n_y + 1}
+                     : std::vector<size_t>{n_y, n_y + 2}) {
+              std::vector<std::array<size_t, 2>> modes{};
+              for (const size_t p : radial_powers(n_r)) {
+                for (size_t j = 0; j < std::min(n_y, target_n_y); ++j) {
+                  modes.push_back({{p, j}});
+                }
+              }
+              check_split_is_exact(source,
+                                   Mesh<3>{{{extent, target_n_y, 1}},
+                                           {{basis, I1Basis, Basis::Cartoon}},
+                                           {{radial_quadrature, quadrature,
+                                             Quadrature::AxialSymmetry}}},
+                                   sizes, modes, function, parity);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// The meshes of the children of a disk (or the disk of a full cylinder) with
+// `n_r` x `n_phi` points: a disk with at least as many radial points (and the
+// same or a different angular extent) for the lower child, and an annulus with
+// a Legendre radial dimension and at least 2 N - 1 radial points for the upper
+// child
+std::vector<Mesh<2>> disk_children(const SegmentSize size, const size_t n_r,
+                                   const size_t n_phi) {
+  if (size == SegmentSize::LowerHalf) {
+    return {disk_mesh(n_r, n_phi), disk_mesh(n_r + 1, 4 * n_r + 1),
+            disk_mesh(n_r + 1, n_phi - 4)};
+  }
+  const auto annulus = [](const size_t annulus_n_r,
+                          const size_t annulus_n_phi) {
+    return Mesh<2>{{{annulus_n_r, annulus_n_phi}},
+                   bases::annulus<>,
+                   {{Quadrature::GaussLobatto, Quadrature::Equiangular}}};
+  };
+  return {annulus(2 * n_r - 1, n_phi), annulus(2 * n_r + 1, n_phi + 4),
+          annulus(2 * n_r - 1, n_phi - 4)};
+}
+
+// Splits of a disk in its radial dimension are exact for the polynomials
+// X^a Y^b in the Cartesian coordinates with a + b <= 2 N - 2 (and at most
+// the highest angular mode of both meshes)
+void test_split_disk() {
+  INFO("Split disk");
+  const auto function = [](const std::array<size_t, 2>& k, const auto& x) {
+    const auto cartesian = disk_cartesian_coordinates(x.get(0), x.get(1));
+    return DataVector{pow(cartesian[0], k[0]) * pow(cartesian[1], k[1])};
+  };
+  for (const size_t n_r : {2_st, 3_st}) {
+    const Mesh<2> source = disk_mesh(n_r, 4 * n_r - 3);
+    for (const auto side : {SegmentSize::LowerHalf, SegmentSize::UpperHalf}) {
+      for (const auto& target : disk_children(side, n_r, source.extents(1))) {
+        check_split_is_exact(
+            source, target, std::array{side, SegmentSize::Full},
+            powers_up_to_degree<2>(std::min(
+                {2 * n_r - 2, source.extents(1) / 2, target.extents(1) / 2})),
+            function);
+      }
+    }
+  }
+}
+
+// Splits of a full cylinder in its radial dimension, its third dimension z, or
+// both, are exact for the polynomials X^a Y^b z^c (see test_split_disk), with
+// c < N_z (and smaller than the extents of both meshes if z isn't split)
+template <Basis I1Basis>
+void test_split_full_cylinder(const Quadrature third_quadrature) {
+  INFO("Split full cylinder");
+  CAPTURE(I1Basis);
+  CAPTURE(third_quadrature);
+  const auto function = [](const std::array<size_t, 3>& k, const auto& x) {
+    const auto cartesian = disk_cartesian_coordinates(x.get(0), x.get(1));
+    return DataVector{pow(cartesian[0], k[0]) * pow(cartesian[1], k[1]) *
+                      pow(x.get(2), k[2])};
+  };
+  const size_t n_r = 2;
+  const size_t n_phi = 5;
+  const size_t n_z = 3;
+  const Mesh<3> source{{{n_r, n_phi, n_z}},
+                       bases::full_cylinder<I1Basis>,
+                       {{Quadrature::GaussRadauUpper, Quadrature::Equiangular,
+                         third_quadrature}}};
+  for (const auto& sizes : all_child_sizes<3>({0, 2})) {
+    std::vector<Mesh<2>> disks = disk_children(sizes[0], n_r, n_phi);
+    if (sizes[0] == SegmentSize::Full) {
+      disks = {disk_mesh(n_r, n_phi), disk_mesh(n_r + 1, 4 * n_r + 1)};
+    }
+    for (const auto& disk : disks) {
+      for (const size_t target_n_z : sizes[2] == SegmentSize::Full
+                                         ? std::vector<size_t>{n_z - 1, n_z + 1}
+                                         : std::vector<size_t>{n_z, n_z + 1}) {
+        std::vector<std::array<size_t, 3>> modes{};
+        for (const auto& disk_powers : powers_up_to_degree<2>(
+                 std::min({2 * n_r - 2, n_phi / 2, disk.extents(1) / 2}))) {
+          for (size_t c = 0; c < std::min(n_z, target_n_z); ++c) {
+            modes.push_back({{disk_powers[0], disk_powers[1], c}});
+          }
+        }
+        check_split_is_exact(
+            source,
+            Mesh<3>{
+                {{disk.extents(0), disk.extents(1), target_n_z}},
+                {{disk.basis(0), disk.basis(1), I1Basis}},
+                {{disk.quadrature(0), disk.quadrature(1), third_quadrature}}},
+            sizes, modes, function);
+      }
+    }
+  }
+}
+
+// Splits of a ball in its radial dimension are exact for the polynomials
+// X^a Y^b Z^c in the Cartesian coordinates with a + b + c <= 2 N - 2 (and at
+// most the l_max of the child). The lower child is a ball with at least as
+// many radial points, and the upper child a spherical shell with a Legendre
+// radial dimension with at least 2 N - 1 points.
+void test_split_ball() {
+  INFO("Split ball");
+  const auto function = [](const std::array<size_t, 3>& k, const auto& x) {
+    const auto cartesian =
+        ball_cartesian_coordinates(x.get(0), x.get(1), x.get(2));
+    return DataVector{pow(cartesian[0], k[0]) * pow(cartesian[1], k[1]) *
+                      pow(cartesian[2], k[2])};
+  };
+  const auto shell = [](const size_t n_r, const size_t l_max) {
+    return Mesh<3>{{{n_r, l_max + 1, 2 * l_max + 1}},
+                   bases::spherical_shell<>,
+                   {{Quadrature::GaussLobatto, Quadrature::Gauss,
+                     Quadrature::Equiangular}}};
+  };
+  for (const size_t n_r : {2_st, 3_st}) {
+    const Mesh<3> source = ball_mesh(n_r);
+    const size_t l_max = 2 * n_r - 2;
+    for (const auto& target : {ball_mesh(n_r), ball_mesh(n_r + 1)}) {
+      check_split_is_exact(source, target,
+                           std::array{SegmentSize::LowerHalf, SegmentSize::Full,
+                                      SegmentSize::Full},
+                           powers_up_to_degree<3>(l_max), function);
+    }
+    for (const auto& target :
+         {shell(2 * n_r - 1, l_max), shell(2 * n_r + 1, l_max + 2),
+          shell(2 * n_r - 1, std::max(l_max - 1, 2_st))}) {
+      check_split_is_exact(
+          source, target,
+          std::array{SegmentSize::UpperHalf, SegmentSize::Full,
+                     SegmentSize::Full},
+          powers_up_to_degree<3>(std::min(l_max, target.extents(1) - 1)),
+          function);
+    }
+  }
+}
 }  // namespace
 
 // [[TimeOut, 10]]
@@ -2515,5 +3005,22 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
   test_spherical_harmonics(make_not_null(&generator));
   test_zernike_b2(make_not_null(&generator));
   test_zernike_b3(make_not_null(&generator));
+}
+
+// [[TimeOut, 10]]
+SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection.Split",
+                  "[NumericalAlgorithms][Spectral][Unit]") {
+  test_split_tensor_products<Basis::Legendre>();
+  test_split_tensor_products<Basis::Chebyshev>();
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    test_split_spherical_shell<Basis::Legendre>(quadrature);
+    test_split_spherical_shell<Basis::Chebyshev>(quadrature);
+    test_split_zernike_b1<Basis::Legendre>(quadrature);
+    test_split_zernike_b1<Basis::Chebyshev>(quadrature);
+    test_split_full_cylinder<Basis::Legendre>(quadrature);
+    test_split_full_cylinder<Basis::Chebyshev>(quadrature);
+  }
+  test_split_disk();
+  test_split_ball();
 }
 }  // namespace Spectral
