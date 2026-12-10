@@ -243,7 +243,7 @@ void test_b2() {
                           domain::topologies::disk};
   const Mesh<2> lower_child_mesh{std::array{3_st, 9_st}, Spectral::bases::disk,
                                  Spectral::quadratures::disk};
-  const Mesh<2> upper_child_mesh{std::array{3_st, 9_st},
+  const Mesh<2> upper_child_mesh{std::array{5_st, 9_st},
                                  Spectral::bases::annulus<>,
                                  Spectral::quadratures::annulus<>};
   const amr::Info<2> parent_info{

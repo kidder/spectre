@@ -19,6 +19,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/Topology.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/MaximumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "Utilities/Algorithm.hpp"
@@ -165,6 +166,19 @@ Mesh<Dim> parent_mesh(const std::vector<Mesh<Dim>>& children_meshes) {
         return extents;
       });
 
+  if (zernike_it != children_meshes.end()) {
+    // The radial dimension of a child without a Zernike basis (the upper
+    // child of a split Zernike element) has about twice as many points as
+    // that of the parent (see child_mesh)
+    parent_extents[0] = 0;
+    for (const auto& child : children_meshes) {
+      parent_extents[0] =
+          std::max(parent_extents[0], has_zernike_basis(child)
+                                          ? child.extents(0)
+                                          : (child.extents(0) + 2) / 2);
+    }
+  }
+
   if constexpr (Dim > 1) {
     if (zernike_it != children_meshes.end()) {
       // B2 and B3 topologies require the radial extents to be related to
@@ -199,8 +213,20 @@ Mesh<Dim> child_mesh(const Mesh<Dim>& parent_mesh,
     auto new_extents = parent_mesh.extents().indices();
     auto new_bases = parent_mesh.basis();
     auto new_quadratures = parent_mesh.quadrature();
-    if (new_extents[0] == 1) {
-      ++new_extents[0];
+    // The upper child has a Legendre-Gauss-Lobatto radial dimension, which
+    // needs 2 N - 1 points to represent the Zernike radial modes of the parent
+    // with N points (whose degree is at most 2 N - 2) exactly, and at least
+    // 2 points. (NeighborsOfChild inverts this to get the mesh of the lower
+    // child from that of the upper child.)
+    new_extents[0] = std::max(2 * new_extents[0] - 1, size_t{2});
+    constexpr size_t max_points =
+        Spectral::maximum_number_of_points<Spectral::Basis::Legendre,
+                                           Spectral::Quadrature::GaussLobatto>;
+    if (new_extents[0] > max_points) {
+      ERROR("Can't split the radial dimension of "
+            << parent_mesh << ": the upper child needs " << new_extents[0]
+            << " radial points, but a Legendre-Gauss-Lobatto mesh has at most "
+            << max_points << ".");
     }
     using ::operator<<;
     if constexpr (Dim == 2) {

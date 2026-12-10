@@ -40,7 +40,9 @@ namespace domain {
 /// B3Longitude to represent a filled ball (including the center)
 ///
 /// \note Currently h-refinement can only be done in dimensions with
-/// Topology::I1
+/// Topology::I1, B1Radial, B2Radial, or B3Radial. Of these, only the projection
+/// from a parent to its children (a split) is supported for B1Radial,
+/// B2Radial, and B3Radial (see Spectral::project).
 ///
 /// \note Currently the hybrid DG-Subcell scheme can be used only in Elements
 /// whose topologies are all among I1, B1Radial, CartoonSphere, and

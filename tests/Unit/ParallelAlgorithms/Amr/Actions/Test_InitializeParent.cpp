@@ -395,7 +395,7 @@ void test_b2() {
 
   Mesh<2> child_1_mesh{std::array{3_st, 9_st}, Spectral::bases::disk,
                        Spectral::quadratures::disk};
-  Mesh<2> child_2_mesh{std::array{4_st, 11_st}, Spectral::bases::annulus<>,
+  Mesh<2> child_2_mesh{std::array{7_st, 11_st}, Spectral::bases::annulus<>,
                        Spectral::quadratures::annulus<>};
   const Mesh<2> expected_parent_mesh{std::array{4_st, 13_st},
                                      Spectral::bases::disk,

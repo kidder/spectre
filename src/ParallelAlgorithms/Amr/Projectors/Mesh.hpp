@@ -41,12 +41,27 @@ Mesh<Dim> p_refined_mesh(const Mesh<Dim>& old_mesh,
 /// for the newly created parent Element.
 ///
 /// \details In each dimension the extent of the parent Mesh will be the
-/// maximum over the extents of each child Mesh
+/// maximum over the extents of each child Mesh. If the parent has a Zernike
+/// radial dimension, a child without one (see child_mesh) contributes
+/// \f$\lceil (N + 1) / 2 \rceil\f$ to the radial extent, where \f$N\f$ is its
+/// radial extent, and the extents of a ZernikeB2 or ZernikeB3 parent are then
+/// made consistent with each other.
 template <size_t Dim>
 Mesh<Dim> parent_mesh(const std::vector<Mesh<Dim>>& children_meshes);
 
 /// Given the `parent_mesh`, returns the Mesh for the newly created child
 /// Element based on the refinement `flags` and `topologies`.
+///
+/// \details If the radial dimension of a parent with a Zernike radial
+/// dimension (domain::Topology::B1Radial, domain::Topology::B2Radial, or
+/// domain::Topology::B3Radial) is split, the lower child keeps the Zernike
+/// mesh, and the upper child gets a Legendre-Gauss-Lobatto radial dimension
+/// (and, for a disk, full cylinder, or ball, a Fourier or spherical-harmonic
+/// angular mesh) with \f$2 N - 1\f$ radial points, where \f$N\f$ is the
+/// radial extent of the parent (but at least 2). This represents the Zernike
+/// radial modes of the parent, whose degree is at most \f$2 N - 2\f$, exactly.
+/// It is an `ERROR` if this exceeds the maximum number of
+/// Legendre-Gauss-Lobatto points.
 template <size_t Dim>
 Mesh<Dim> child_mesh(const Mesh<Dim>& parent_mesh,
                      const ElementId<Dim>& child_id,

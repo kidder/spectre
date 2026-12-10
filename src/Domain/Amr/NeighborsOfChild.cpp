@@ -86,9 +86,13 @@ neighbors_of_child(
       if (parent.external_boundaries().contains(direction)) {
         result.second.insert({{direction, id}, parent_info.new_mesh});
       } else {
-        // This is a Bn topology
+        // This is a Bn topology. The new mesh of the parent is that of the
+        // upper child, whose radial dimension has 2 N - 1 points (at least 2)
+        // where N is the radial extent of the lower child (see
+        // amr::projectors::child_mesh)
         const auto new_parent_mesh = parent_info.new_mesh;
-        const auto extents = new_parent_mesh.extents().indices();
+        auto extents = new_parent_mesh.extents().indices();
+        extents[0] = (extents[0] + 1) / 2;
         const auto& topologies = parent.topologies();
         if constexpr (VolumeDim == 2) {
           using ::operator<<;

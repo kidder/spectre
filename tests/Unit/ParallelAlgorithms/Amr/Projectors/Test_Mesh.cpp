@@ -12,6 +12,7 @@
 #include "Domain/Structure/SegmentId.hpp"
 #include "Domain/Structure/Topology.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/MaximumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "ParallelAlgorithms/Amr/Projectors/Mesh.hpp"
@@ -326,11 +327,15 @@ void test_disk() {
   CHECK(amr::projectors::p_refined_mesh(
             mesh_0, make_array<2>(amr::Flag::DecreaseResolution), topologies) ==
         mesh_c);
-  const Mesh<2> mesh_a{std::array{4_st, 5_st}, Spectral::bases::annulus<>,
+  // An annulus with N radial points contributes ceil((N + 1) / 2) radial
+  // points to the parent disk
+  const Mesh<2> mesh_a{std::array{7_st, 5_st}, Spectral::bases::annulus<>,
                        Spectral::quadratures::annulus<>};
   CHECK(amr::projectors::parent_mesh(std::vector{mesh_0, mesh_a}) == mesh_r);
-  const Mesh<2> mesh_uc{std::array{3_st, 9_st}, Spectral::bases::annulus<>,
+  // The upper child has 2 N - 1 radial points
+  const Mesh<2> mesh_uc{std::array{5_st, 9_st}, Spectral::bases::annulus<>,
                         Spectral::quadratures::annulus<>};
+  CHECK(amr::projectors::parent_mesh(std::vector{mesh_0, mesh_uc}) == mesh_0);
   const ElementId<2> lower_child{0,
                                  std::array{SegmentId{1, 0}, SegmentId{0, 0}}};
   const ElementId<2> upper_child{0,
@@ -361,11 +366,11 @@ void test_full_cylinder() {
   CHECK(amr::projectors::p_refined_mesh(
             mesh_0, make_array<3>(amr::Flag::DecreaseResolution), topologies) ==
         mesh_c);
-  const Mesh<3> mesh_cs{std::array{4_st, 5_st, 6_st},
+  const Mesh<3> mesh_cs{std::array{7_st, 5_st, 6_st},
                         Spectral::bases::cylindrical_shell<>,
                         Spectral::quadratures::cylindrical_shell<>};
   CHECK(amr::projectors::parent_mesh(std::vector{mesh_0, mesh_cs}) == mesh_r);
-  const Mesh<3> mesh_uc{std::array{3_st, 9_st, 6_st},
+  const Mesh<3> mesh_uc{std::array{5_st, 9_st, 6_st},
                         Spectral::bases::cylindrical_shell<>,
                         Spectral::quadratures::cylindrical_shell<>};
   const ElementId<3> lower_child{
@@ -383,6 +388,8 @@ void test_full_cylinder() {
             std::array{amr::Flag::Split, amr::Flag::DoNothing,
                        amr::Flag::IncreaseResolution},
             topologies) == mesh_uc);
+  CHECK(amr::projectors::parent_mesh(std::vector{mesh_0, mesh_uc}) ==
+        Mesh<3>{std::array{3_st, 9_st, 6_st}, bases, quadratures});
 #ifdef SPECTRE_DEBUG
   const Mesh<3> mesh_mismatch_basis{
       std::array{2_st, 5_st, 4_st},
@@ -428,9 +435,10 @@ void test_full_sphere() {
                         Spectral::bases::spherical_shell<>,
                         Spectral::quadratures::spherical_shell<>};
   CHECK(amr::projectors::parent_mesh(std::vector{mesh_0, mesh_cs}) == mesh_r);
-  const Mesh<3> mesh_uc{std::array{3_st, 5_st, 9_st},
+  const Mesh<3> mesh_uc{std::array{5_st, 5_st, 9_st},
                         Spectral::bases::spherical_shell<>,
                         Spectral::quadratures::spherical_shell<>};
+  CHECK(amr::projectors::parent_mesh(std::vector{mesh_0, mesh_uc}) == mesh_0);
   const ElementId<3> lower_child{
       0, std::array{SegmentId{1, 0}, SegmentId{0, 0}, SegmentId{0, 0}}};
   const ElementId<3> upper_child{
@@ -518,13 +526,37 @@ void test_cartoon_sphere_inner() {
       0, std::array{SegmentId{1, 1}, SegmentId{0, 0}, SegmentId{0, 0}}};
   CHECK(amr::projectors::child_mesh(mesh_0, lower_child, split, topologies) ==
         mesh_0);
-  const Mesh<3> mesh_uc{std::array{2_st, 1_st, 1_st},
+  // The upper child has 2 N - 1 radial points, but at least 2
+  const Mesh<3> mesh_uc{std::array{3_st, 1_st, 1_st},
                         Spectral::bases::cartoon_sphere<>,
                         Spectral::quadratures::cartoon_sphere<>};
   CHECK(amr::projectors::child_mesh(mesh_0, upper_child, split, topologies) ==
         mesh_uc);
+  CHECK(amr::projectors::parent_mesh(std::vector{mesh_0, mesh_uc}) == mesh_0);
+  const Mesh<3> mesh_c_uc{std::array{2_st, 1_st, 1_st},
+                          Spectral::bases::cartoon_sphere<>,
+                          Spectral::quadratures::cartoon_sphere<>};
   CHECK(amr::projectors::child_mesh(mesh_c, upper_child, split, topologies) ==
-        mesh_uc);
+        mesh_c_uc);
+  // The upper child can't have more than the maximum number of
+  // Legendre-Gauss-Lobatto points
+  const size_t max_points =
+      Spectral::maximum_number_of_points<Spectral::Basis::Legendre,
+                                         Spectral::Quadrature::GaussLobatto>;
+  const auto parent_with_extent = [](const size_t extent) {
+    return Mesh<3>{std::array{extent, 1_st, 1_st},
+                   Spectral::bases::cartoon_sphere_inner,
+                   Spectral::quadratures::cartoon_sphere_inner};
+  };
+  CHECK(amr::projectors::child_mesh(parent_with_extent((max_points + 1) / 2),
+                                    upper_child, split, topologies) ==
+        Mesh<3>{std::array{max_points, 1_st, 1_st},
+                Spectral::bases::cartoon_sphere<>,
+                Spectral::quadratures::cartoon_sphere<>});
+  CHECK_THROWS_WITH(
+      amr::projectors::child_mesh(parent_with_extent((max_points + 3) / 2),
+                                  upper_child, split, topologies),
+      Catch::Matchers::ContainsSubstring("Can't split the radial dimension"));
 }
 }  // namespace
 

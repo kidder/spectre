@@ -203,7 +203,7 @@ void test_b2() {
   const Mesh<2> expected_lower_child_mesh{std::array{3_st, 9_st},
                                           Spectral::bases::disk,
                                           Spectral::quadratures::disk};
-  const Mesh<2> expected_upper_child_mesh{std::array{3_st, 9_st},
+  const Mesh<2> expected_upper_child_mesh{std::array{5_st, 9_st},
                                           Spectral::bases::annulus<>,
                                           Spectral::quadratures::annulus<>};
   amr::Info<2> parent_info{std::array{amr::Flag::Split, amr::Flag::DoNothing},

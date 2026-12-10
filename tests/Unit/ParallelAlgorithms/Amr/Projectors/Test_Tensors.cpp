@@ -259,6 +259,17 @@ void test_nonuniform_join() {
                                get<Tag2<Dim>>(parent_data), custom_approx);
 }
 
+// The logical coordinate of the parent covering the logical coordinate `x` of
+// a child on the `side` of the parent (or of the parent itself, if `side` is
+// nullopt)
+DataVector parent_coordinate(const DataVector& x,
+                             const std::optional<Side>& side) {
+  if (not side.has_value()) {
+    return x;
+  }
+  return 0.5 * x + (side.value() == Side::Lower ? -0.5 : 0.5);
+}
+
 // A function of the radius r with the given parity: an even polynomial of
 // degree 4 or an odd polynomial of degree 3
 DataVector radial_function_with_parity(const DataVector& r,
@@ -272,12 +283,15 @@ DataVector radial_function_with_parity(const DataVector& r,
 // even in x are even polynomials of degree 4 in the radius r and odd
 // components are odd polynomials of degree 3, which meshes with at least 3
 // points represent exactly (with N points, even functions up to degree 2 N - 2
-// and odd ones up to degree 2 N - 3)
+// and odd ones up to degree 2 N - 3). On a child (`side`), r is the radius of
+// the parent.
 template <typename TensorType>
-TensorType make_tensor_with_parity(const Mesh<3>& mesh,
-                                   const double tensor_scale) {
+TensorType make_tensor_with_parity(
+    const Mesh<3>& mesh, const double tensor_scale,
+    const std::optional<Side>& side = std::nullopt) {
   // The logical coordinate is in [-1, 1] and r in [0, 1]
-  const DataVector r = 0.5 * (get<0>(logical_coordinates(mesh)) + 1.0);
+  const DataVector r =
+      0.5 * (parent_coordinate(get<0>(logical_coordinates(mesh)), side) + 1.0);
   constexpr auto parities = Spectral::make_component_parity_array<TensorType>();
   TensorType result{mesh.number_of_grid_points()};
   for (size_t i = 0; i < result.size(); ++i) {
@@ -323,17 +337,6 @@ void test_p_refine_zernike_b1() {
         db::get<Tag2<3>>(box),
         make_tensor_with_parity<typename Tag2<3>::type>(new_mesh, 8.0));
   }
-}
-
-// The logical coordinate of the parent covering the logical coordinate `x` of
-// a child on the `side` of the parent (or of the parent itself, if `side` is
-// nullopt)
-DataVector parent_coordinate(const DataVector& x,
-                             const std::optional<Side>& side) {
-  if (not side.has_value()) {
-    return x;
-  }
-  return 0.5 * x + (side.value() == Side::Lower ? -0.5 : 0.5);
 }
 
 // A tensor on a bases::cartoon_cylinder_inner mesh: each component is the
@@ -427,6 +430,26 @@ void check_split(const Mesh<3>& parent_mesh,
   }
 }
 
+// Split a bases::cartoon_sphere_inner element in its ZernikeB1 radial
+// dimension: the lower child keeps the ZernikeB1 mesh, and the upper child gets
+// a Legendre radial dimension with 2 N - 1 points (see
+// amr::projectors::child_mesh), which represents the data exactly. The
+// projection to both children depends on the parity of each tensor component.
+void test_split_cartoon_sphere_inner() {
+  const auto make_tensor =
+      []<typename Tag>(const Mesh<3>& mesh, const std::optional<Side>& side,
+                       const double tensor_scale, Tag /*meta*/) {
+        return make_tensor_with_parity<typename Tag::type>(mesh, tensor_scale,
+                                                           side);
+      };
+  check_split(Mesh<3>{{{3, 1, 1}},
+                      Spectral::bases::cartoon_sphere_inner,
+                      Spectral::quadratures::cartoon_sphere_inner},
+              domain::topologies::cartoon_sphere_inner, 0,
+              {{amr::Flag::Split, amr::Flag::DoNothing, amr::Flag::DoNothing}},
+              make_tensor);
+}
+
 // Split a bases::cartoon_cylinder_inner element in the axial dimension y,
 // while the ZernikeB1 radial dimension keeps its extent or is p-refined or
 // p-coarsened. The projection of the radial dimension then depends on the
@@ -487,6 +510,7 @@ SPECTRE_TEST_CASE("Unit.Amr.Projectors.Tensors", "[ParallelAlgorithms][Unit]") {
   test_p_refine<2>();
   test_p_refine<3>();
   test_p_refine_zernike_b1();
+  test_split_cartoon_sphere_inner();
   test_split_cartoon_cylinder_inner();
   test_split_full_cylinder();
   test_h_refine<1>();
