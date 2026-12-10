@@ -2988,6 +2988,751 @@ void test_split_ball() {
     }
   }
 }
+// A function on a parent mesh, given its values at logical coordinates of the
+// parent
+template <size_t Dim>
+using ParentFunction = std::function<DataVector(
+    const tnsr::I<DataVector, Dim, Frame::ElementLogical>&)>;
+
+// A random combination, with coefficients in [-1, 1], of the functions
+// `basis_function(mode, x)` for the `modes`
+template <size_t Dim, typename Mode, typename F, typename Generator>
+ParentFunction<Dim> random_combination(
+    const std::vector<Mode>& modes, F basis_function,
+    const gsl::not_null<Generator*> generator) {
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  std::vector<double> coefficients(modes.size());
+  for (double& coefficient : coefficients) {
+    coefficient = dist(*generator);
+  }
+  return [modes, coefficients, basis_function = std::move(basis_function)](
+             const tnsr::I<DataVector, Dim, Frame::ElementLogical>& x) {
+    DataVector result(x.get(0).size(), 0.0);
+    for (size_t i = 0; i < modes.size(); ++i) {
+      result += coefficients[i] * basis_function(modes[i], x);
+    }
+    return result;
+  };
+}
+
+// A parent mesh, the children it is split into in the dimension `split_dim`,
+// and a random function represented on the parent
+template <size_t Dim>
+struct SplitCase {
+  Mesh<Dim> parent;
+  size_t split_dim;
+  Mesh<Dim> lower_child;
+  Mesh<Dim> upper_child;
+  Parity parity;
+  ParentFunction<Dim> function;
+  // The integral of data on a mesh covering the given part (Full for the
+  // parent) of the parent, in the same measure for the parent and the
+  // children, or nullptr if this case doesn't test integrals
+  std::function<double(const DataVector&, const Mesh<Dim>&, SegmentSize)>
+      integral{};
+};
+
+// The values of `data` on `mesh` at the points with index `index` in the
+// dimension `dim`
+template <size_t Dim>
+DataVector values_on_slice(const DataVector& data, const Mesh<Dim>& mesh,
+                           const size_t dim, const size_t index) {
+  DataVector result(mesh.number_of_grid_points() / mesh.extents(dim));
+  size_t k = 0;
+  for (IndexIterator<Dim> point(mesh.extents()); point; ++point) {
+    if ((*point)[dim] == index) {
+      result[k] = data[point.collapsed_index()];
+      ++k;
+    }
+  }
+  return result;
+}
+
+// Checks of a split:
+// - Splitting projects the function of the parent exactly to each child: the
+//   projection is the function at the points of the child.
+// - The data on the children is continuous across the interface between
+//   them, if both children have points on it.
+// - The integral over the parent is the sum of the integrals over the
+//   children.
+template <size_t Dim>
+void check_split_case(const SplitCase<Dim>& split_case) {
+  const auto& [parent, split_dim, lower_child, upper_child, parity, function,
+               integral] = split_case;
+  CAPTURE(parent);
+  CAPTURE(split_dim);
+  CAPTURE(lower_child);
+  CAPTURE(upper_child);
+  CAPTURE(parity);
+  const DataVector parent_data = function(logical_coordinates(parent));
+  const auto project_to_child = [&](const Mesh<Dim>& child,
+                                    const SegmentSize size) {
+    auto sizes = make_array<Dim>(SegmentSize::Full);
+    gsl::at(sizes, split_dim) = size;
+    const DataVector projected = Spectral::project(
+        parent_data, parent, child, make_array<Dim>(SegmentSize::Full), sizes,
+        false, parity);
+    {
+      INFO("Random data is projected exactly");
+      CAPTURE(size);
+      check_data(projected, function(parent_logical_coordinates(child, sizes)),
+                 1.e-12);
+    }
+    return projected;
+  };
+  const DataVector lower_data =
+      project_to_child(lower_child, SegmentSize::LowerHalf);
+  const DataVector upper_data =
+      project_to_child(upper_child, SegmentSize::UpperHalf);
+  // Whether the child has a point at the upper (or lower) end of the split
+  // dimension
+  const auto has_point_at_end = [&split_dim](const Mesh<Dim>& child,
+                                             const bool upper_end) {
+    const Quadrature quadrature = child.quadrature(split_dim);
+    return quadrature == Quadrature::GaussLobatto or
+           (upper_end and quadrature == Quadrature::GaussRadauUpper);
+  };
+  if (has_point_at_end(lower_child, true) and
+      has_point_at_end(upper_child, false)) {
+    INFO("The children are continuous across their interface");
+    check_data(values_on_slice(lower_data, lower_child, split_dim,
+                               lower_child.extents(split_dim) - 1),
+               values_on_slice(upper_data, upper_child, split_dim, 0), 1.e-12);
+  }
+  if (integral) {
+    INFO("The integral over the parent is conserved");
+    const double parent_integral =
+        integral(parent_data, parent, SegmentSize::Full);
+    CHECK(integral(lower_data, lower_child, SegmentSize::LowerHalf) +
+              integral(upper_data, upper_child, SegmentSize::UpperHalf) ==
+          approx(parent_integral).epsilon(1.e-12).scale(1.0));
+  }
+}
+
+// The integral, with the measure r^(d - 1) dr in the radial dimension
+// (r in [0, 1] on the parent) and the `angular_weights`, over the part of a
+// parent with a Zernike radial dimension that `mesh` covers: the parent and
+// its lower child have a Zernike radial dimension, and its upper child a
+// Legendre-Gauss-Lobatto radial dimension
+double zernike_integral(const DataVector& data, const Mesh<1>& radial_mesh,
+                        const SegmentSize size, const size_t d,
+                        const DataVector& angular_weights) {
+  const size_t n_r = radial_mesh.extents(0);
+  DataVector radial_weights{};
+  if (size == SegmentSize::UpperHalf) {
+    const auto [x, weights] =
+        compute_collocation_points_and_weights<Basis::Legendre,
+                                               Quadrature::GaussLobatto>(n_r);
+    // r = (x + 3) / 4 and dr = dx / 4
+    radial_weights = weights * pow(0.25 * (x + 3.0), d - 1) * 0.25;
+  } else {
+    radial_weights =
+        d == 1 ? compute_collocation_points_and_weights<
+                     Basis::ZernikeB1, Quadrature::GaussRadauUpper>(n_r)
+                     .second
+        : d == 2 ? compute_collocation_points_and_weights<
+                       Basis::ZernikeB2, Quadrature::GaussRadauUpper>(n_r)
+                       .second
+                 : compute_collocation_points_and_weights<
+                       Basis::ZernikeB3, Quadrature::GaussRadauUpper>(n_r)
+                       .second;
+    // The weights integrate r^(d - 1) dr up to normalization, and the lower
+    // child covers r in [0, 1/2]
+    radial_weights *=
+        (size == SegmentSize::LowerHalf ? std::pow(0.5, d) : 1.0) /
+        (static_cast<double>(d) * sum(radial_weights));
+  }
+  REQUIRE(data.size() == n_r * angular_weights.size());
+  double result = 0.0;
+  for (size_t a = 0; a < angular_weights.size(); ++a) {
+    for (size_t i = 0; i < n_r; ++i) {
+      result += radial_weights[i] * angular_weights[a] * data[i + n_r * a];
+    }
+  }
+  return result;
+}
+
+// The value of the 1D basis function k of `basis` at x, where the ZernikeB1
+// basis has the angular index m (0 for even and 1 for odd functions)
+DataVector basis_function_value(const Basis basis, const size_t k,
+                                const size_t m, const DataVector& x) {
+  switch (basis) {
+    case Basis::Legendre:
+      return compute_basis_function_value<Basis::Legendre>(k, x);
+    case Basis::Chebyshev:
+      return compute_basis_function_value<Basis::Chebyshev>(k, x);
+    case Basis::Fourier:
+      return compute_basis_function_value<Basis::Fourier>(k, x);
+    case Basis::ZernikeB1:
+      return compute_basis_function_value<Basis::ZernikeB1>(2 * k + m, m, x);
+    case Basis::Cartoon:
+      return DataVector(x.size(), 1.0);
+    default:
+      ERROR("Unexpected basis " << basis);
+  }
+}
+
+// A random function on the tensor-product `mesh`: a combination of the
+// products of the 1D basis functions
+template <size_t Dim, typename Generator>
+ParentFunction<Dim> random_tensor_product_function(
+    const Mesh<Dim>& mesh, const Parity parity,
+    const gsl::not_null<Generator*> generator) {
+  const size_t m = parity == Parity::Odd ? 1 : 0;
+  Index<Dim> num_modes{};
+  for (size_t d = 0; d < Dim; ++d) {
+    num_modes[d] = mesh.basis(d) == Basis::ZernikeB1 ? mesh.extents(d) - m
+                                                     : mesh.extents(d);
+  }
+  return random_combination<Dim>(
+      multi_indices(num_modes),
+      [bases = mesh.basis(), m](
+          const Index<Dim>& k,
+          const tnsr::I<DataVector, Dim, Frame::ElementLogical>& x) {
+        DataVector result(x.get(0).size(), 1.0);
+        for (size_t d = 0; d < Dim; ++d) {
+          result *= basis_function_value(gsl::at(bases, d), k[d], m, x.get(d));
+        }
+        return result;
+      },
+      generator);
+}
+
+// The modes (n, l, l + m) of the functions R(r) Y_lm(theta, phi) with
+// l <= l_max and a radial function of index n < num_radial_modes (for a
+// spherical shell), or n = l, l + 2, ... <= n_max (for a ZernikeB3 ball)
+std::vector<std::array<size_t, 3>> spherical_modes(
+    const size_t num_radial_modes, const size_t l_max, const bool zernike) {
+  std::vector<std::array<size_t, 3>> result{};
+  for (size_t l = 0; l <= l_max; ++l) {
+    for (size_t l_plus_m = 0; l_plus_m <= 2 * l; ++l_plus_m) {
+      for (size_t n = zernike ? l : 0; n < num_radial_modes;
+           n += zernike ? 2 : 1) {
+        result.push_back({{n, l, l_plus_m}});
+      }
+    }
+  }
+  return result;
+}
+
+DataVector real_ylm(const std::array<size_t, 3>& mode, const DataVector& theta,
+                    const DataVector& phi) {
+  return ylm::real_spherical_harmonic(
+      theta, phi, mode[1],
+      static_cast<int>(mode[2]) - static_cast<int>(mode[1]));
+}
+
+// The value of the disk function R_n^m(r) cos(m phi) (s = 0) or
+// R_n^m(r) sin(m phi) (s = 1) for the disk mode (n, m, s)
+DataVector disk_function(const std::array<size_t, 3>& mode, const DataVector& x,
+                         const DataVector& phi) {
+  const auto [n, m, s] = mode;
+  return compute_basis_function_value<Basis::ZernikeB2>(n, m, x) *
+         (s == 0 ? DataVector{cos(static_cast<double>(m) * phi)}
+                 : DataVector{sin(static_cast<double>(m) * phi)});
+}
+
+// The disk modes (n, m, s) with n <= n_max and m <= m_max
+std::vector<std::array<size_t, 3>> disk_function_modes(const size_t n_max,
+                                                       const size_t m_max) {
+  std::vector<std::array<size_t, 3>> result{};
+  for (size_t m = 0; m <= m_max; ++m) {
+    for (size_t n = m; n <= n_max; n += 2) {
+      for (size_t s = 0; s < (m == 0 ? 1 : 2); ++s) {
+        result.push_back({{n, m, s}});
+      }
+    }
+  }
+  return result;
+}
+
+// Split cases for tensor-product meshes, in each Legendre or Chebyshev
+// dimension. The children have the same mesh as the parent.
+template <size_t Dim, typename Generator>
+void add_tensor_product_split_cases(
+    const gsl::not_null<std::vector<SplitCase<Dim>>*> cases,
+    const std::array<Basis, Dim>& bases,
+    const std::array<Quadrature, Dim>& quadratures,
+    const std::vector<size_t>& polynomial_extents,
+    const gsl::not_null<Generator*> generator) {
+  const bool is_hypercube = alg::all_of(bases, [](const Basis basis) {
+    return basis == Basis::Legendre or basis == Basis::Chebyshev;
+  });
+  for (const size_t extent : polynomial_extents) {
+    std::array<size_t, Dim> extents{};
+    for (size_t d = 0; d < Dim; ++d) {
+      gsl::at(extents, d) =
+          gsl::at(bases, d) == Basis::Cartoon
+              ? 1
+              : (gsl::at(bases, d) == Basis::Fourier ? 5 : extent);
+    }
+    const Mesh<Dim> mesh{extents, bases, quadratures};
+    for (size_t d = 0; d < Dim; ++d) {
+      if (gsl::at(bases, d) != Basis::Legendre and
+          gsl::at(bases, d) != Basis::Chebyshev) {
+        continue;
+      }
+      SplitCase<Dim> split_case{mesh,
+                                d,
+                                mesh,
+                                mesh,
+                                Parity::Uninitialized,
+                                random_tensor_product_function(
+                                    mesh, Parity::Uninitialized, generator)};
+      // The unweighted integral (the Jacobian of a child is 1/2)
+      if (is_hypercube) {
+        split_case.integral = [](const DataVector& data,
+                                 const Mesh<Dim>& child_mesh,
+                                 const SegmentSize size) {
+          return definite_integral(data, child_mesh) *
+                 (size == SegmentSize::Full ? 1.0 : 0.5);
+        };
+      }
+      cases->push_back(std::move(split_case));
+    }
+  }
+}
+
+// Split cases for spherical shells in the radial dimension
+template <Basis I1Basis, typename Generator>
+void add_spherical_shell_split_cases(
+    const gsl::not_null<std::vector<SplitCase<3>>*> cases,
+    const Quadrature radial_quadrature,
+    const gsl::not_null<Generator*> generator) {
+  const size_t n_r = 4;
+  const size_t l_max = 3;
+  const Mesh<3> mesh{
+      {{n_r, l_max + 1, 2 * l_max + 1}},
+      bases::spherical_shell<I1Basis>,
+      {{radial_quadrature, Quadrature::Gauss, Quadrature::Equiangular}}};
+  cases->push_back(
+      {mesh, 0, mesh, mesh, Parity::Uninitialized,
+       random_combination<3>(
+           spherical_modes(n_r, l_max, false),
+           [](const std::array<size_t, 3>& mode,
+              const tnsr::I<DataVector, 3, Frame::ElementLogical>& x) {
+             return DataVector{
+                 compute_basis_function_value<I1Basis>(mode[0], x.get(0)) *
+                 real_ylm(mode, x.get(1), x.get(2))};
+           },
+           generator)});
+}
+
+// Split cases for the ZernikeB1 meshes bases::cartoon_sphere_inner and
+// bases::cartoon_cylinder_inner (in their radial dimension, and for the
+// latter in y). The upper child of the radial dimension has
+// 2 N - 1 Legendre-Gauss-Lobatto points, as amr::projectors::child_mesh gives
+// it.
+template <typename Generator>
+void add_zernike_b1_split_cases(
+    const gsl::not_null<std::vector<SplitCase<3>>*> cases,
+    const Quadrature y_quadrature, const gsl::not_null<Generator*> generator) {
+  for (const auto parity : {Parity::Even, Parity::Odd}) {
+    for (const size_t n_r : {2_st, 3_st}) {
+      const size_t upper_n_r = 2 * n_r - 1;
+      const Mesh<3> sphere{{{n_r, 1, 1}},
+                           bases::cartoon_sphere_inner,
+                           quadratures::cartoon_sphere_inner};
+      SplitCase<3> sphere_case{
+          sphere,
+          0,
+          sphere,
+          Mesh<3>{{{upper_n_r, 1, 1}},
+                  bases::cartoon_sphere<>,
+                  quadratures::cartoon_sphere<>},
+          parity,
+          random_tensor_product_function(sphere, parity, generator)};
+      // The quadrature of a ZernikeB1 dimension integrates only even
+      // functions exactly
+      if (parity == Parity::Even) {
+        sphere_case.integral = [](const DataVector& data, const Mesh<3>& mesh,
+                                  const SegmentSize size) {
+          return zernike_integral(data, mesh.slice_through(0), size, 1,
+                                  DataVector(1, 1.0));
+        };
+      }
+      cases->push_back(std::move(sphere_case));
+      const Mesh<3> cylinder{{{n_r, 3, 1}},
+                             bases::cartoon_cylinder_inner<>,
+                             {{Quadrature::GaussRadauUpper, y_quadrature,
+                               Quadrature::AxialSymmetry}}};
+      const auto cylinder_function =
+          random_tensor_product_function(cylinder, parity, generator);
+      cases->push_back({cylinder, 0, cylinder,
+                        Mesh<3>{{{upper_n_r, 3, 1}},
+                                bases::cartoon_cylinder<>,
+                                {{Quadrature::GaussLobatto, y_quadrature,
+                                  Quadrature::AxialSymmetry}}},
+                        parity, cylinder_function});
+      cases->push_back(
+          {cylinder, 1, cylinder, cylinder, parity, cylinder_function});
+    }
+  }
+}
+
+// Split cases for disks in the radial dimension. The upper child is an
+// annulus with 2 N - 1 Legendre-Gauss-Lobatto radial points.
+template <typename Generator>
+void add_disk_split_cases(const gsl::not_null<std::vector<SplitCase<2>>*> cases,
+                          const gsl::not_null<Generator*> generator) {
+  for (const size_t n_r : {2_st, 3_st}) {
+    const Mesh<2> disk = disk_mesh(n_r, 4 * n_r - 3);
+    const Mesh<2> annulus{
+        {{2 * n_r - 1, 4 * n_r - 3}}, bases::annulus<>, quadratures::annulus<>};
+    SplitCase<2> split_case{
+        disk,
+        0,
+        disk,
+        annulus,
+        Parity::Uninitialized,
+        random_combination<2>(
+            disk_function_modes(2 * n_r - 2, 2 * n_r - 2),
+            [](const std::array<size_t, 3>& mode,
+               const tnsr::I<DataVector, 2, Frame::ElementLogical>& x) {
+              return disk_function(mode, x.get(0), x.get(1));
+            },
+            generator)};
+    // The integral with the area element r dr dphi
+    split_case.integral = [](const DataVector& data, const Mesh<2>& mesh,
+                             const SegmentSize size) {
+      return zernike_integral(
+          data, mesh.slice_through(0), size, 2,
+          DataVector(
+              mesh.extents(1),
+              2.0 * std::numbers::pi / static_cast<double>(mesh.extents(1))));
+    };
+    cases->push_back(std::move(split_case));
+  }
+}
+
+// Split cases for full cylinders in the radial dimension and in z. The upper
+// child of the radial dimension has 2 N - 1 Legendre-Gauss-Lobatto radial
+// points.
+template <Basis I1Basis, typename Generator>
+void add_full_cylinder_split_cases(
+    const gsl::not_null<std::vector<SplitCase<3>>*> cases,
+    const Quadrature third_quadrature,
+    const gsl::not_null<Generator*> generator) {
+  const size_t n_r = 2;
+  const size_t n_phi = 5;
+  const size_t n_z = 3;
+  const Mesh<3> cylinder{{{n_r, n_phi, n_z}},
+                         bases::full_cylinder<I1Basis>,
+                         {{Quadrature::GaussRadauUpper, Quadrature::Equiangular,
+                           third_quadrature}}};
+  std::vector<std::array<size_t, 4>> modes{};
+  for (const auto& disk_mode : disk_function_modes(2 * n_r - 2, n_phi / 2)) {
+    for (size_t k = 0; k < n_z; ++k) {
+      modes.push_back({{disk_mode[0], disk_mode[1], disk_mode[2], k}});
+    }
+  }
+  const auto function = random_combination<3>(
+      modes,
+      [](const std::array<size_t, 4>& mode,
+         const tnsr::I<DataVector, 3, Frame::ElementLogical>& x) {
+        return DataVector{
+            disk_function({{mode[0], mode[1], mode[2]}}, x.get(0), x.get(1)) *
+            compute_basis_function_value<I1Basis>(mode[3], x.get(2))};
+      },
+      generator);
+  cases->push_back({cylinder, 0, cylinder,
+                    Mesh<3>{{{2 * n_r - 1, n_phi, n_z}},
+                            {{Basis::Legendre, Basis::Fourier, I1Basis}},
+                            {{Quadrature::GaussLobatto, Quadrature::Equiangular,
+                              third_quadrature}}},
+                    Parity::Uninitialized, function});
+  cases->push_back(
+      {cylinder, 2, cylinder, cylinder, Parity::Uninitialized, function});
+}
+
+// Split cases for balls in the radial dimension. The upper child is a
+// spherical shell with 2 N - 1 Legendre-Gauss-Lobatto radial points.
+template <typename Generator>
+void add_ball_split_cases(const gsl::not_null<std::vector<SplitCase<3>>*> cases,
+                          const gsl::not_null<Generator*> generator) {
+  for (const size_t n_r : {2_st, 3_st}) {
+    const size_t l_max = 2 * n_r - 2;
+    const Mesh<3> ball = ball_mesh(n_r);
+    SplitCase<3> split_case{
+        ball,
+        0,
+        ball,
+        Mesh<3>{{{2 * n_r - 1, l_max + 1, 2 * l_max + 1}},
+                bases::spherical_shell<>,
+                quadratures::spherical_shell<>},
+        Parity::Uninitialized,
+        random_combination<3>(
+            spherical_modes(l_max + 1, l_max, true),
+            [](const std::array<size_t, 3>& mode,
+               const tnsr::I<DataVector, 3, Frame::ElementLogical>& x) {
+              return DataVector{compute_basis_function_value<Basis::ZernikeB3>(
+                                    mode[0], mode[1], x.get(0)) *
+                                real_ylm(mode, x.get(1), x.get(2))};
+            },
+            generator)};
+    // The integral with the volume element r^2 dr dOmega. With 2 N - 1
+    // radial points, the quadrature of the upper child is exact for N >= 3.
+    if (n_r >= 3) {
+      split_case.integral = [](const DataVector& data, const Mesh<3>& mesh,
+                               const SegmentSize size) {
+        return zernike_integral(data, mesh.slice_through(0), size, 3,
+                                spherical_surface_weights(mesh.extents(1) - 1));
+      };
+    }
+    cases->push_back(std::move(split_case));
+  }
+}
+
+template <typename Generator>
+void test_split_cases(const gsl::not_null<Generator*> generator) {
+  INFO("Split random data");
+  std::vector<SplitCase<1>> cases_1d{};
+  std::vector<SplitCase<2>> cases_2d{};
+  std::vector<SplitCase<3>> cases_3d{};
+  for (const auto basis : {Basis::Legendre, Basis::Chebyshev}) {
+    for (const auto quadrature :
+         {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+      const size_t min_extent = quadrature == Quadrature::Gauss ? 1 : 2;
+      add_tensor_product_split_cases<1>(make_not_null(&cases_1d), {{basis}},
+                                        {{quadrature}}, {min_extent, 3, 6},
+                                        generator);
+      add_tensor_product_split_cases<2>(
+          make_not_null(&cases_2d), make_array<2>(basis),
+          make_array<2>(quadrature), {3}, generator);
+      add_tensor_product_split_cases<3>(
+          make_not_null(&cases_3d), make_array<3>(basis),
+          make_array<3>(quadrature), {3}, generator);
+      add_tensor_product_split_cases<2>(
+          make_not_null(&cases_2d), {{basis, Basis::Fourier}},
+          {{quadrature, Quadrature::Equiangular}}, {3}, generator);
+      add_tensor_product_split_cases<3>(
+          make_not_null(&cases_3d), {{basis, Basis::Fourier, basis}},
+          {{quadrature, Quadrature::Equiangular, quadrature}}, {3}, generator);
+      add_tensor_product_split_cases<3>(
+          make_not_null(&cases_3d), {{basis, Basis::Cartoon, Basis::Cartoon}},
+          {{quadrature, Quadrature::SphericalSymmetry,
+            Quadrature::SphericalSymmetry}},
+          {3}, generator);
+      add_tensor_product_split_cases<3>(
+          make_not_null(&cases_3d), {{basis, basis, Basis::Cartoon}},
+          {{quadrature, quadrature, Quadrature::AxialSymmetry}}, {3},
+          generator);
+    }
+  }
+  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+    add_spherical_shell_split_cases<Basis::Legendre>(make_not_null(&cases_3d),
+                                                     quadrature, generator);
+    add_spherical_shell_split_cases<Basis::Chebyshev>(make_not_null(&cases_3d),
+                                                      quadrature, generator);
+    add_zernike_b1_split_cases(make_not_null(&cases_3d), quadrature, generator);
+    add_full_cylinder_split_cases<Basis::Legendre>(make_not_null(&cases_3d),
+                                                   quadrature, generator);
+    add_full_cylinder_split_cases<Basis::Chebyshev>(make_not_null(&cases_3d),
+                                                    quadrature, generator);
+  }
+  add_disk_split_cases(make_not_null(&cases_2d), generator);
+  add_ball_split_cases(make_not_null(&cases_3d), generator);
+  for (const auto& split_case : cases_1d) {
+    check_split_case(split_case);
+  }
+  for (const auto& split_case : cases_2d) {
+    check_split_case(split_case);
+  }
+  for (const auto& split_case : cases_3d) {
+    check_split_case(split_case);
+  }
+}
+
+// If the upper child of a parent with a Zernike radial dimension has fewer
+// than 2 N - 1 radial points, the projection isn't exact, but is the
+// (unweighted) L2 projection in the radial dimension: at each angular point,
+// the error is orthogonal to the Legendre polynomials P_k(x) with k < N_upper,
+// where x is the logical coordinate of the upper child.
+template <size_t Dim>
+void check_upper_child_is_l2_projection(const Mesh<Dim>& parent,
+                                        const Mesh<Dim>& upper_child,
+                                        const Parity parity,
+                                        const ParentFunction<Dim>& function) {
+  CAPTURE(parent);
+  CAPTURE(upper_child);
+  CAPTURE(parity);
+  auto sizes = make_array<Dim>(SegmentSize::Full);
+  sizes[0] = SegmentSize::UpperHalf;
+  const DataVector projected = Spectral::project(
+      function(logical_coordinates(parent)), parent, upper_child,
+      make_array<Dim>(SegmentSize::Full), sizes, false, parity);
+  // Evaluate the function and the projection at Gauss points of the upper
+  // child, which integrate the products of the error and the P_k exactly
+  const size_t n_r = upper_child.extents(0);
+  const size_t num_angular_points = upper_child.number_of_grid_points() / n_r;
+  const size_t num_quadrature_points = n_r + parent.extents(0);
+  const auto [x, weights] = compute_collocation_points_and_weights<
+      Basis::Legendre, Quadrature::Gauss>(num_quadrature_points);
+  const Matrix interpolation =
+      interpolation_matrix(upper_child.slice_through(0), x);
+  const auto x_upper_child = parent_logical_coordinates(upper_child, sizes);
+  tnsr::I<DataVector, Dim, Frame::ElementLogical> x_quadrature(
+      num_quadrature_points * num_angular_points);
+  for (size_t a = 0; a < num_angular_points; ++a) {
+    for (size_t q = 0; q < num_quadrature_points; ++q) {
+      x_quadrature.get(0)[q + num_quadrature_points * a] = 0.5 * (x[q] + 1.0);
+      for (size_t d = 1; d < Dim; ++d) {
+        x_quadrature.get(d)[q + num_quadrature_points * a] =
+            x_upper_child.get(d)[n_r * a];
+      }
+    }
+  }
+  const DataVector exact = function(x_quadrature);
+  DataVector error(exact.size());
+  for (size_t a = 0; a < num_angular_points; ++a) {
+    for (size_t q = 0; q < num_quadrature_points; ++q) {
+      double interpolated = 0.0;
+      for (size_t i = 0; i < n_r; ++i) {
+        interpolated += interpolation(q, i) * projected[i + n_r * a];
+      }
+      error[q + num_quadrature_points * a] =
+          exact[q + num_quadrature_points * a] - interpolated;
+    }
+  }
+  double worst_inner_product = 0.0;
+  for (size_t k = 0; k < n_r; ++k) {
+    const DataVector legendre =
+        compute_basis_function_value<Basis::Legendre>(k, x);
+    for (size_t a = 0; a < num_angular_points; ++a) {
+      double inner_product = 0.0;
+      for (size_t q = 0; q < num_quadrature_points; ++q) {
+        inner_product +=
+            weights[q] * legendre[q] * error[q + num_quadrature_points * a];
+      }
+      worst_inner_product =
+          std::max(worst_inner_product, std::abs(inner_product));
+    }
+  }
+  CHECK(worst_inner_product <= 1.e-12 * (1.0 + max(abs(exact))));
+  // The child is too coarse for the projection to be exact
+  CHECK(max(abs(error)) > 1.e-8);
+}
+
+template <typename Generator>
+void test_split_to_coarse_upper_child(
+    const gsl::not_null<Generator*> generator) {
+  INFO("Split to an upper child with fewer than 2 N - 1 radial points");
+  for (const size_t n_r : {3_st, 4_st}) {
+    for (const size_t upper_n_r : {2_st, 2 * n_r - 2}) {
+      CAPTURE(upper_n_r);
+      for (const auto parity : {Parity::Even, Parity::Odd}) {
+        const Mesh<3> sphere{{{n_r, 1, 1}},
+                             bases::cartoon_sphere_inner,
+                             quadratures::cartoon_sphere_inner};
+        // Odd data has degree at most 2 N - 3, which 2 N - 2 points represent
+        // exactly
+        check_upper_child_is_l2_projection(
+            sphere,
+            Mesh<3>{{{parity == Parity::Odd ? std::min(upper_n_r, 2 * n_r - 3)
+                                            : upper_n_r,
+                      1, 1}},
+                    bases::cartoon_sphere<>,
+                    quadratures::cartoon_sphere<>},
+            parity, random_tensor_product_function(sphere, parity, generator));
+      }
+      std::vector<SplitCase<2>> disk_cases{};
+      add_disk_split_cases(make_not_null(&disk_cases), generator);
+      for (const auto& disk_case : disk_cases) {
+        if (disk_case.parent.extents(0) != n_r) {
+          continue;
+        }
+        check_upper_child_is_l2_projection(
+            disk_case.parent,
+            Mesh<2>{{{upper_n_r, disk_case.parent.extents(1)}},
+                    bases::annulus<>,
+                    quadratures::annulus<>},
+            Parity::Uninitialized, disk_case.function);
+      }
+      std::vector<SplitCase<3>> ball_cases{};
+      add_ball_split_cases(make_not_null(&ball_cases), generator);
+      for (const auto& ball_case : ball_cases) {
+        if (ball_case.parent.extents(0) != n_r) {
+          continue;
+        }
+        const size_t l_max = ball_case.parent.extents(1) - 1;
+        check_upper_child_is_l2_projection(
+            ball_case.parent,
+            Mesh<3>{{{upper_n_r, l_max + 1, 2 * l_max + 1}},
+                    bases::spherical_shell<>,
+                    quadratures::spherical_shell<>},
+            Parity::Uninitialized, ball_case.function);
+      }
+    }
+  }
+}
+
+// Splitting a Variables projects each component as a DataVector, with the
+// parity of the component for a ZernikeB1 dimension: the x component of a
+// vector is odd, the other components even
+template <size_t Dim, typename Generator>
+void check_split_variables(const Mesh<Dim>& parent, const Mesh<Dim>& child,
+                           const std::array<SegmentSize, Dim>& child_sizes,
+                           const gsl::not_null<Generator*> generator) {
+  CAPTURE(parent);
+  CAPTURE(child);
+  CAPTURE(child_sizes);
+  using vars_tags = tmpl::list<ScalarVar, VectorVar<Dim>>;
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  Variables<vars_tags> parent_vars(parent.number_of_grid_points());
+  fill_with_random_values(make_not_null(&parent_vars), generator,
+                          make_not_null(&dist));
+  const auto child_vars =
+      Spectral::project(parent_vars, parent, child,
+                        make_array<Dim>(SegmentSize::Full), child_sizes);
+  const bool has_parity = parent.basis(0) == Basis::ZernikeB1;
+  tmpl::for_each<vars_tags>([&](auto tag_v) {
+    using tag = tmpl::type_from<decltype(tag_v)>;
+    CAPTURE(db::tag_name<tag>());
+    for (size_t i = 0; i < get<tag>(parent_vars).size(); ++i) {
+      CAPTURE(i);
+      const Parity parity =
+          has_parity
+              ? (std::is_same_v<tag, VectorVar<Dim>> and i == 0 ? Parity::Odd
+                                                                : Parity::Even)
+              : Parity::Uninitialized;
+      check_data(get<tag>(child_vars)[i],
+                 Spectral::project(get<tag>(parent_vars)[i], parent, child,
+                                   make_array<Dim>(SegmentSize::Full),
+                                   child_sizes, false, parity),
+                 1.e-14);
+    }
+  });
+}
+
+template <typename Generator>
+void test_split_variables(const gsl::not_null<Generator*> generator) {
+  INFO("Split Variables");
+  std::vector<SplitCase<2>> cases_2d{};
+  std::vector<SplitCase<3>> cases_3d{};
+  add_disk_split_cases(make_not_null(&cases_2d), generator);
+  add_zernike_b1_split_cases(make_not_null(&cases_3d), Quadrature::Gauss,
+                             generator);
+  add_full_cylinder_split_cases<Basis::Legendre>(
+      make_not_null(&cases_3d), Quadrature::GaussLobatto, generator);
+  add_ball_split_cases(make_not_null(&cases_3d), generator);
+  add_tensor_product_split_cases<3>(
+      make_not_null(&cases_3d), make_array<3>(Basis::Chebyshev),
+      make_array<3>(Quadrature::GaussLobatto), {3}, generator);
+  const auto check_cases = [&generator](const auto& cases) {
+    for (const auto& split_case : cases) {
+      constexpr size_t Dim = std::decay_t<decltype(split_case.parent)>::dim;
+      auto sizes = make_array<Dim>(SegmentSize::Full);
+      gsl::at(sizes, split_case.split_dim) = SegmentSize::LowerHalf;
+      check_split_variables(split_case.parent, split_case.lower_child, sizes,
+                            generator);
+      gsl::at(sizes, split_case.split_dim) = SegmentSize::UpperHalf;
+      check_split_variables(split_case.parent, split_case.upper_child, sizes,
+                            generator);
+    }
+  };
+  check_cases(cases_2d);
+  check_cases(cases_3d);
+}
 }  // namespace
 
 // [[TimeOut, 10]]
@@ -3010,6 +3755,7 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection",
 // [[TimeOut, 10]]
 SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection.Split",
                   "[NumericalAlgorithms][Spectral][Unit]") {
+  MAKE_GENERATOR(generator);
   test_split_tensor_products<Basis::Legendre>();
   test_split_tensor_products<Basis::Chebyshev>();
   for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
@@ -3022,5 +3768,8 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection.Split",
   }
   test_split_disk();
   test_split_ball();
+  test_split_cases(make_not_null(&generator));
+  test_split_to_coarse_upper_child(make_not_null(&generator));
+  test_split_variables(make_not_null(&generator));
 }
 }  // namespace Spectral
