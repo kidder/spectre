@@ -37,6 +37,7 @@
 #include "NumericalAlgorithms/Spectral/InterpolationMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/Limits.hpp"
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
+#include "NumericalAlgorithms/Spectral/MaximumNumberOfPoints.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Parity.hpp"
 #include "NumericalAlgorithms/Spectral/Projection.hpp"
@@ -3089,9 +3090,9 @@ DataVector join_children(const DataVector& lower_data,
 //   them, if both children have points on it.
 // - The integral over the parent is the sum of the integrals over the
 //   children.
-// - If the split dimension is Legendre, joining the children (with as many
-//   points as the parent, or one more, in the split dimension) recovers the
-//   parent. (Joins of other bases aren't supported.)
+// - If the split dimension is Legendre or Chebyshev, joining the children
+//   (with as many points as the parent, or one more, in the split dimension)
+//   recovers the parent. (Joins of other bases aren't supported.)
 template <size_t Dim>
 void check_split_case(const SplitCase<Dim>& split_case) {
   const auto& [parent, split_dim, lower_child, upper_child, parity, function,
@@ -3144,7 +3145,8 @@ void check_split_case(const SplitCase<Dim>& split_case) {
               integral(upper_data, upper_child, SegmentSize::UpperHalf) ==
           approx(parent_integral).epsilon(1.e-12).scale(1.0));
   }
-  if (parent.basis(split_dim) == Basis::Legendre) {
+  if (parent.basis(split_dim) == Basis::Legendre or
+      parent.basis(split_dim) == Basis::Chebyshev) {
     INFO("Joining the children recovers the parent");
     for (const size_t extra_points : {0_st, 1_st}) {
       CAPTURE(extra_points);
@@ -3596,65 +3598,128 @@ void test_split_cases(const gsl::not_null<Generator*> generator) {
   }
 }
 
-// Joining Legendre children with any extents (fewer, as many, or more points
-// than the parent) is the L2 projection of the piecewise data on the children
-// to the parent: the error is orthogonal to the Legendre polynomials P_k with
-// k < N of the parent. (With k = 0, the join conserves the integral.)
+// Joining Legendre or Chebyshev children with any extents (fewer, as many, or
+// more points than the parent) is the L2 projection of the piecewise data on
+// the children to the parent, with the weight function of the basis: the error
+// is orthogonal to the basis functions (P_k or T_k) with k < N of the parent.
+// (With k = 0, the join conserves the (weighted) integral.) For massive
+// operands, the projection from a child to the parent is the transpose of the
+// projection from the parent to the child.
 template <typename Generator>
-void test_join_is_l2_projection(const gsl::not_null<Generator*> generator) {
-  INFO("Joining Legendre children is the L2 projection");
+void test_joins(const gsl::not_null<Generator*> generator) {
+  INFO("Joining children");
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
-  for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
-    const size_t min_extent = quadrature == Quadrature::Gauss ? 1 : 2;
-    for (size_t parent_extent = min_extent; parent_extent <= 6;
-         ++parent_extent) {
-      const Mesh<1> parent{parent_extent, Basis::Legendre, quadrature};
-      for (const size_t lower_extent :
-           {std::max(parent_extent - 1, min_extent), parent_extent + 2}) {
-        for (const size_t upper_extent :
-             {parent_extent, std::max(parent_extent - 1, min_extent)}) {
-          const Mesh<1> lower_child{lower_extent, Basis::Legendre, quadrature};
-          const Mesh<1> upper_child{upper_extent, Basis::Legendre, quadrature};
-          CAPTURE(parent);
-          CAPTURE(lower_child);
-          CAPTURE(upper_child);
-          const std::array children_data{
-              make_with_random_values<DataVector>(
-                  generator, make_not_null(&dist), DataVector(lower_extent)),
-              make_with_random_values<DataVector>(
-                  generator, make_not_null(&dist), DataVector(upper_extent))};
-          const DataVector parent_data =
-              join_children(children_data[0], children_data[1], lower_child,
-                            upper_child, parent, 0, Parity::Uninitialized);
-          // The inner products over each child with a Gauss quadrature
-          // that is exact for them
-          const size_t num_quadrature_points =
-              parent_extent + std::max(lower_extent, upper_extent);
-          const auto [x, weights] = compute_collocation_points_and_weights<
-              Basis::Legendre, Quadrature::Gauss>(num_quadrature_points);
-          std::vector<double> inner_products(parent_extent, 0.0);
-          double scale = 0.0;
-          for (const auto& [child, data, offset] :
-               {std::tuple{lower_child, children_data[0], -1.0},
-                std::tuple{upper_child, children_data[1], 1.0}}) {
-            // The points x of the child are at 0.5 (x +- 1) in the parent
-            const DataVector x_parent = 0.5 * (x + offset);
-            const DataVector error =
-                matrix_times_vector(interpolation_matrix(child, x), data) -
-                matrix_times_vector(interpolation_matrix(parent, x_parent),
-                                    parent_data);
-            scale = std::max(scale, max(abs(data)));
-            for (size_t k = 0; k < parent_extent; ++k) {
-              // dx = dx_child / 2
-              inner_products[k] +=
-                  0.5 * sum(weights * error *
-                            compute_basis_function_value<Basis::Legendre>(
-                                k, x_parent));
+  for (const auto basis : {Basis::Legendre, Basis::Chebyshev}) {
+    // Points and weights on each half of the parent (x in [-1, 0] and [0, 1])
+    // that integrate the inner products exactly (Legendre) or to round-off
+    // (Chebyshev, where x = cos(theta) removes the singularity of the weight
+    // function 1 / sqrt(1 - x^2) at the end of the half)
+    const auto quadrature_on_half = [&basis](const SegmentSize size,
+                                             const size_t num_points) {
+      const auto [t, weights] =
+          compute_collocation_points_and_weights<Basis::Legendre,
+                                                 Quadrature::Gauss>(num_points);
+      const double sign = size == SegmentSize::LowerHalf ? -1.0 : 1.0;
+      if (basis == Basis::Legendre) {
+        return std::pair{DataVector{0.5 * (t + sign)},
+                         DataVector{0.5 * weights}};
+      }
+      const double quarter_pi = 0.25 * std::numbers::pi;
+      return std::pair{
+          DataVector{
+              cos(quarter_pi * (t + 1.0) +
+                  (size == SegmentSize::LowerHalf ? 2.0 : 0.0) * quarter_pi)},
+          DataVector{quarter_pi * weights}};
+    };
+    const auto basis_function = [&basis](const size_t k, const DataVector& x) {
+      return basis == Basis::Legendre
+                 ? compute_basis_function_value<Basis::Legendre>(k, x)
+                 : compute_basis_function_value<Basis::Chebyshev>(k, x);
+    };
+    for (const auto quadrature :
+         {Quadrature::Gauss, Quadrature::GaussLobatto}) {
+      const size_t min_extent = quadrature == Quadrature::Gauss ? 1 : 2;
+      // Small extents, and the largest supported extents (where the
+      // integrands have the highest frequencies)
+      const size_t max_extent =
+          basis == Basis::Legendre
+              ? Spectral::maximum_number_of_points<Basis::Legendre,
+                                                   Quadrature::Gauss>
+              : Spectral::maximum_number_of_points<Basis::Chebyshev,
+                                                   Quadrature::Gauss>;
+      for (const size_t parent_extent : {min_extent, min_extent + 1, 3_st, 4_st,
+                                         5_st, 6_st, max_extent - 2}) {
+        const Mesh<1> parent{parent_extent, basis, quadrature};
+        for (const size_t lower_extent :
+             {std::max(parent_extent - 1, min_extent), parent_extent + 2}) {
+          for (const size_t upper_extent :
+               {parent_extent, std::max(parent_extent - 1, min_extent)}) {
+            const std::array children{Mesh<1>{lower_extent, basis, quadrature},
+                                      Mesh<1>{upper_extent, basis, quadrature}};
+            const std::array sizes{SegmentSize::LowerHalf,
+                                   SegmentSize::UpperHalf};
+            CAPTURE(parent);
+            CAPTURE(children);
+            const std::array children_data{
+                make_with_random_values<DataVector>(
+                    generator, make_not_null(&dist), DataVector(lower_extent)),
+                make_with_random_values<DataVector>(
+                    generator, make_not_null(&dist), DataVector(upper_extent))};
+            const DataVector parent_data =
+                join_children(children_data[0], children_data[1], children[0],
+                              children[1], parent, 0, Parity::Uninitialized);
+            {
+              INFO("Joining is the L2 projection");
+              std::vector<double> inner_products(parent_extent, 0.0);
+              for (size_t c = 0; c < 2; ++c) {
+                const auto [x, weights] = quadrature_on_half(
+                    gsl::at(sizes, c), 2 * (parent_extent + lower_extent) + 10);
+                // The points x of the parent are at 2 x -+ 1 in the child
+                const DataVector x_child =
+                    2.0 * x +
+                    (gsl::at(sizes, c) == SegmentSize::LowerHalf ? 1.0 : -1.0);
+                const DataVector error =
+                    matrix_times_vector(
+                        interpolation_matrix(gsl::at(children, c), x_child),
+                        gsl::at(children_data, c)) -
+                    matrix_times_vector(interpolation_matrix(parent, x),
+                                        parent_data);
+                for (size_t k = 0; k < parent_extent; ++k) {
+                  inner_products[k] +=
+                      sum(weights * error * basis_function(k, x));
+                }
+              }
+              // Round-off grows with the number of points
+              const double tolerance =
+                  1.e-14 * square(static_cast<double>(lower_extent));
+              for (size_t k = 0; k < parent_extent; ++k) {
+                CAPTURE(k);
+                CHECK(std::abs(inner_products[k]) <= tolerance);
+              }
             }
-          }
-          for (size_t k = 0; k < parent_extent; ++k) {
-            CAPTURE(k);
-            CHECK(std::abs(inner_products[k]) <= 1.e-13 * (1.0 + scale));
+            {
+              INFO("Massive joins are the transpose of splits");
+              // The child must have at least as many points as the parent
+              const auto& child = children[0];
+              if (child.extents(0) < parent_extent) {
+                continue;
+              }
+              const auto parent_values = make_with_random_values<DataVector>(
+                  generator, make_not_null(&dist), DataVector(parent_extent));
+              for (const auto size : sizes) {
+                CAPTURE(size);
+                const DataVector restricted = Spectral::project(
+                    children_data[0], child, parent, std::array{size},
+                    std::array{SegmentSize::Full}, true);
+                const DataVector prolonged = Spectral::project(
+                    parent_values, parent, child, std::array{SegmentSize::Full},
+                    std::array{size});
+                CHECK(sum(restricted * parent_values) ==
+                      approx(sum(children_data[0] * prolonged))
+                          .epsilon(1.e-13)
+                          .scale(1.0));
+              }
+            }
           }
         }
       }
@@ -3890,6 +3955,6 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection.Split",
   test_split_cases(make_not_null(&generator));
   test_split_to_coarse_upper_child(make_not_null(&generator));
   test_split_variables(make_not_null(&generator));
-  test_join_is_l2_projection(make_not_null(&generator));
+  test_joins(make_not_null(&generator));
 }
 }  // namespace Spectral

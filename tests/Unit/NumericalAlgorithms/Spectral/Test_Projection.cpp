@@ -1436,20 +1436,23 @@ void test_project_zernike_errors() {
   }
 }
 
-// Only the Legendre basis supports the projection from a child to its parent,
-// and only the Legendre and Chebyshev bases the projection from a parent to a
-// child, which must have at least as many points. These are ERRORs (also in
-// release builds) because AMR can request them.
+// Only the Legendre and Chebyshev bases support h-refinement, and the
+// projection from a parent to a child must have a child with at least as many
+// points. These are ERRORs (also in release builds, where the ASSERT on the
+// bases doesn't catch a Fourier child first), because AMR can request them.
 void test_h_refinement_errors() {
+  const Mesh<1> fourier{5, Basis::Fourier, Quadrature::Equiangular};
+  for (const auto size : {SegmentSize::LowerHalf, SegmentSize::UpperHalf}) {
+    CHECK_THROWS_WITH(
+        Spectral::projection_matrix_child_to_parent(fourier, fourier, size),
+        Catch::Matchers::ContainsSubstring("Unsupported projection "
+                                           "combination") or
+            Catch::Matchers::ContainsSubstring(
+                "h-restriction (from a child to its parent) is only "
+                "supported"));
+  }
   for (const auto quadrature : {Quadrature::Gauss, Quadrature::GaussLobatto}) {
-    const Mesh<1> chebyshev_parent{4, Basis::Chebyshev, quadrature};
-    const Mesh<1> chebyshev_child{5, Basis::Chebyshev, quadrature};
     for (const auto size : {SegmentSize::LowerHalf, SegmentSize::UpperHalf}) {
-      CHECK_THROWS_WITH(
-          Spectral::projection_matrix_child_to_parent(chebyshev_child,
-                                                      chebyshev_parent, size),
-          Catch::Matchers::ContainsSubstring(
-              "h-restriction (from a child to its parent) is only supported"));
       for (const auto basis : {Basis::Legendre, Basis::Chebyshev}) {
         CHECK_THROWS_WITH(
             Spectral::projection_matrix_parent_to_child(

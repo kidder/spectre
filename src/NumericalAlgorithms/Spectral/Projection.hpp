@@ -57,9 +57,15 @@ bool needs_projection(const Mesh<Dim>& mesh1, const Mesh<Dim>& mesh2,
  * projection used for the Legendre basis, it therefore does not conserve the
  * integral \f$\int f(x) \mathrm{d}x\f$ when restricting to fewer points, but
  * the weighted integral \f$\int f(x) / \sqrt{1-x^2} \mathrm{d}x\f$. With
- * h-refinement, only the projection from a parent to a child (with at least
- * as many points) is supported: it interpolates, as for the Legendre basis.
- * The projection from a child to its parent is an `ERROR`.
+ * h-refinement, the projection from a parent to a child (with at least as
+ * many points) interpolates, as for the Legendre basis. The projection from a
+ * child to its parent is the L2 projection, with the Chebyshev weight function
+ * of the parent, of the data on the child (extended by zero to the other half
+ * of the parent) to the polynomials the parent represents. Joining children
+ * (adding the projections from each child) therefore conserves the weighted
+ * integral over the parent, and recovers the data on the parent after a split.
+ * For massive operands it is the transpose of the projection from the parent
+ * to the child, as for the Legendre basis.
  *
  * \par Massive quantities
  * If the quantity that should be projected is not a function over the

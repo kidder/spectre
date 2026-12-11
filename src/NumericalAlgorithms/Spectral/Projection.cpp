@@ -8,6 +8,7 @@
 #include <cmath>
 #include <functional>
 #include <initializer_list>
+#include <numbers>
 #include <ostream>
 #include <type_traits>
 #include <vector>
@@ -55,8 +56,7 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
   const bool both_legendre = parent_mesh.basis(0) == Basis::Legendre and
                              child_mesh.basis(0) == Basis::Legendre;
 
-  // Chebyshev with Chebyshev (any segment size, but only
-  // projection_matrix_parent_to_child() supports h-refinement)
+  // Chebyshev with Chebyshev (any segment size)
   const bool both_chebyshev = parent_mesh.basis(0) == Basis::Chebyshev and
                               child_mesh.basis(0) == Basis::Chebyshev;
 
@@ -106,6 +106,62 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
              << max_points << "). Got parent: " << parent_mesh
              << ", child: " << child_mesh);
 }
+
+// The projection from a Chebyshev child (covering the half `size` of its
+// parent) to its Chebyshev parent: the L2 projection, with the Chebyshev
+// weight function w(x) = 1 / sqrt(1 - x^2) of the parent, of the data on the
+// child (extended by zero to the other half of the parent) to the polynomials
+// the parent represents. The parent's Chebyshev coefficients are
+// c_k = (T_k, u) / (T_k, T_k) with (f, g) = int f(x) g(x) w(x) dx. The weight
+// is singular at the end x = 1 (x = -1) of the upper (lower) half, so the
+// integrals over the child use x = cos(theta), with theta in [0, pi / 2]
+// ([pi / 2, pi]), where w(x) dx = -d theta and the integrand u(cos(theta))
+// cos(k theta) is a smooth trigonometric polynomial (of frequency at most
+// N_child + N_parent - 2). A Gauss-Legendre quadrature in theta doesn't
+// integrate it exactly, but converges exponentially: with the points used here
+// (more than eight per period of the highest frequency), it is accurate to
+// round-off.
+Matrix chebyshev_child_to_parent_matrix(const Mesh<1>& child_mesh,
+                                        const Mesh<1>& parent_mesh,
+                                        const SegmentSize size) {
+  const size_t n_child = child_mesh.extents(0);
+  const size_t n_parent = parent_mesh.extents(0);
+  const size_t num_quadrature_points = 2 * (n_child + n_parent) + 10;
+  const auto [t, t_weights] = compute_collocation_points_and_weights<
+      Basis::Legendre, Quadrature::Gauss>(num_quadrature_points);
+  // The points theta = pi / 4 (t + 1) on the upper half, and theta + pi / 2
+  // on the lower half (with d theta = pi / 4 dt)
+  const double quarter_pi = 0.25 * std::numbers::pi;
+  const DataVector theta =
+      quarter_pi * (t + 1.0) +
+      (size == SegmentSize::LowerHalf ? 2.0 : 0.0) * quarter_pi;
+  const DataVector x_parent = cos(theta);
+  // The logical coordinates of the child: x_parent = (x_child -+ 1) / 2
+  const DataVector x_child = size == SegmentSize::LowerHalf
+                                 ? DataVector{2.0 * x_parent + 1.0}
+                                 : DataVector{2.0 * x_parent - 1.0};
+  const Matrix interpolation = interpolation_matrix(child_mesh, x_child);
+  const DataVector& parent_points = collocation_points(parent_mesh);
+  // result = synthesis * analysis * interpolation, where the analysis matrix
+  // computes the coefficients c_k from the values at the quadrature points
+  Matrix synthesis(n_parent, n_parent);
+  Matrix analysis(n_parent, num_quadrature_points);
+  for (size_t k = 0; k < n_parent; ++k) {
+    const DataVector t_k =
+        compute_basis_function_value<Basis::Chebyshev>(k, x_parent);
+    // (T_k, T_k) = pi for k = 0 and pi / 2 otherwise
+    const double norm = k == 0 ? std::numbers::pi : 0.5 * std::numbers::pi;
+    for (size_t q = 0; q < num_quadrature_points; ++q) {
+      analysis(k, q) = quarter_pi * t_weights[q] * t_k[q] / norm;
+    }
+    const DataVector t_k_at_parent_points =
+        compute_basis_function_value<Basis::Chebyshev>(k, parent_points);
+    for (size_t i = 0; i < n_parent; ++i) {
+      synthesis(i, k) = t_k_at_parent_points[i];
+    }
+  }
+  return synthesis * analysis * interpolation;
+}
 }  // namespace
 
 template <size_t Dim>
@@ -139,12 +195,13 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
   constexpr size_t min_points_f =
       minimum_number_of_points<Basis::Fourier, Quadrature::Equiangular>;
   verify_meshes(parent_mesh, child_mesh, size);
-  // An ERROR rather than an ASSERT, because AMR can join Chebyshev elements,
-  // which would otherwise silently give wrong values
-  if (size != SegmentSize::Full and parent_mesh.basis(0) != Basis::Legendre) {
+  // An ERROR rather than an ASSERT, because it would otherwise silently give
+  // wrong values
+  if (size != SegmentSize::Full and parent_mesh.basis(0) != Basis::Legendre and
+      parent_mesh.basis(0) != Basis::Chebyshev) {
     ERROR(
         "h-restriction (from a child to its parent) is only supported for "
-        "the Legendre basis. Got parent: "
+        "the Legendre and Chebyshev bases. Got parent: "
         << parent_mesh << ", child: " << child_mesh << ", size: " << size);
   }
 
@@ -181,19 +238,22 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                                 Basis::Legendre, q_child, n_child,
                                 local_child_size);
         });
-    const static auto cache_chebyshev =
-        make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                            Quadrature::GaussLobatto>,
-                           CacheRange<min_points_c, max_points_c + 1>,
-                           CacheEnumeration<Quadrature, Quadrature::Gauss,
-                                            Quadrature::GaussLobatto>,
-                           CacheRange<min_points_c, max_points_c + 1>>(
-            [compute_matrix](const Quadrature q_parent, const size_t n_parent,
-                             const Quadrature q_child, const size_t n_child) {
-              return compute_matrix(Basis::Chebyshev, q_parent, n_parent,
-                                    Basis::Chebyshev, q_child, n_child,
-                                    SegmentSize::Full);
-            });
+    const static auto cache_chebyshev = make_runtime_cache<
+        CacheEnumeration<Quadrature, Quadrature::Gauss,
+                         Quadrature::GaussLobatto>,
+        CacheRange<min_points_c, max_points_c + 1>,
+        CacheEnumeration<Quadrature, Quadrature::Gauss,
+                         Quadrature::GaussLobatto>,
+        CacheRange<min_points_c, max_points_c + 1>,
+        CacheEnumeration<SegmentSize, SegmentSize::Full, SegmentSize::UpperHalf,
+                         SegmentSize::LowerHalf>>(
+        [compute_matrix](const Quadrature q_parent, const size_t n_parent,
+                         const Quadrature q_child, const size_t n_child,
+                         const SegmentSize local_child_size) {
+          return compute_matrix(Basis::Chebyshev, q_parent, n_parent,
+                                Basis::Chebyshev, q_child, n_child,
+                                local_child_size);
+        });
     const static auto cache_fourier =
         make_runtime_cache<CacheRange<min_points_f, max_points_f + 1>,
                            CacheRange<min_points_f, max_points_f + 1>>(
@@ -209,7 +269,8 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                             size);
     } else if (parent_mesh.basis(0) == Basis::Chebyshev) {
       return cache_chebyshev(parent_mesh.quadrature(0), parent_mesh.extents(0),
-                             child_mesh.quadrature(0), child_mesh.extents(0));
+                             child_mesh.quadrature(0), child_mesh.extents(0),
+                             size);
     } else {
       // Both Fourier and ZernikeB2 get here
       // In terms of angular interpolation, ZernikeB2 with Equiangular
@@ -217,6 +278,28 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
       // matrices do not make a distinction
       return cache_fourier(parent_mesh.extents(0), child_mesh.extents(0));
     }
+  }
+
+  if (parent_mesh.basis(0) == Basis::Chebyshev and size != SegmentSize::Full) {
+    const static auto cache_chebyshev_halves =
+        make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                            Quadrature::GaussLobatto>,
+                           CacheRange<min_points_c, max_points_c + 1>,
+                           CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                            Quadrature::GaussLobatto>,
+                           CacheRange<min_points_c, max_points_c + 1>,
+                           CacheEnumeration<SegmentSize, SegmentSize::UpperHalf,
+                                            SegmentSize::LowerHalf>>(
+            [](const Quadrature q_parent, const size_t n_parent,
+               const Quadrature q_child, const size_t n_child,
+               const SegmentSize local_child_size) {
+              return chebyshev_child_to_parent_matrix(
+                  {n_child, Basis::Chebyshev, q_child},
+                  {n_parent, Basis::Chebyshev, q_parent}, local_child_size);
+            });
+    return cache_chebyshev_halves(
+        parent_mesh.quadrature(0), parent_mesh.extents(0),
+        child_mesh.quadrature(0), child_mesh.extents(0), size);
   }
 
   switch (size) {
