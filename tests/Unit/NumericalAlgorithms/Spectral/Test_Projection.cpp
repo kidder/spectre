@@ -1315,7 +1315,6 @@ void test_project_zernike_errors() {
   const auto full_2d = make_array<2>(SegmentSize::Full);
   const auto full_3d = make_array<3>(SegmentSize::Full);
   const auto lower_2d = std::array{SegmentSize::LowerHalf, SegmentSize::Full};
-  const auto upper_2d = std::array{SegmentSize::UpperHalf, SegmentSize::Full};
   const auto lower_3d =
       std::array{SegmentSize::LowerHalf, SegmentSize::Full, SegmentSize::Full};
   const auto upper_3d =
