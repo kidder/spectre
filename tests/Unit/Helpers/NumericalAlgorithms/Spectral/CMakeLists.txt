@@ -4,6 +4,7 @@
 set(LIBRARY "SpectralHelpers")
 
 set(LIBRARY_SOURCES
+  AmrProjection.cpp
   BallTestFunctions.cpp
   DiskTestFunctions.cpp
   FourierTestFunctions.cpp
@@ -19,5 +20,6 @@ target_link_libraries(
   DataStructures
   DataStructuresHelpers
   Spectral
+  SphericalHarmonics
   Utilities
   )
