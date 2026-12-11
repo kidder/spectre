@@ -3090,9 +3090,9 @@ DataVector join_children(const DataVector& lower_data,
 //   them, if both children have points on it.
 // - The integral over the parent is the sum of the integrals over the
 //   children.
-// - If the split dimension is Legendre or Chebyshev, joining the children
-//   (with as many points as the parent, or one more, in the split dimension)
-//   recovers the parent. (Joins of other bases aren't supported.)
+// - Joining the children recovers the parent. If the split dimension is
+//   Legendre or Chebyshev, so does joining children with one more point in
+//   the split dimension.
 template <size_t Dim>
 void check_split_case(const SplitCase<Dim>& split_case) {
   const auto& [parent, split_dim, lower_child, upper_child, parity, function,
@@ -3145,9 +3145,15 @@ void check_split_case(const SplitCase<Dim>& split_case) {
               integral(upper_data, upper_child, SegmentSize::UpperHalf) ==
           approx(parent_integral).epsilon(1.e-12).scale(1.0));
   }
+  {
+    INFO("Joining the children recovers the parent");
+    check_data(join_children(lower_data, upper_data, lower_child, upper_child,
+                             parent, split_dim, parity),
+               parent_data, 1.e-12);
+  }
   if (parent.basis(split_dim) == Basis::Legendre or
       parent.basis(split_dim) == Basis::Chebyshev) {
-    INFO("Joining the children recovers the parent");
+    INFO("Joining children with more points recovers the parent");
     for (const size_t extra_points : {0_st, 1_st}) {
       CAPTURE(extra_points);
       auto child_extents = parent.extents().indices();
@@ -3727,6 +3733,287 @@ void test_joins(const gsl::not_null<Generator*> generator) {
   }
 }
 
+// The parent function `function` with the radial logical coordinate of the
+// child covering `size` of the parent as its argument
+template <size_t Dim>
+ParentFunction<Dim> in_child_coordinates(ParentFunction<Dim> function,
+                                         const SegmentSize size) {
+  return [function = std::move(function),
+          size](const tnsr::I<DataVector, Dim, Frame::ElementLogical>& x) {
+    auto x_child = x;
+    x_child.get(0) =
+        2.0 * x.get(0) + (size == SegmentSize::LowerHalf ? 1.0 : -1.0);
+    return function(x_child);
+  };
+}
+
+// A join of the children of a parent with a Zernike radial dimension (of a
+// d-dimensional ball), with functions represented on the children and the
+// basis functions of the parent (all with parent logical coordinates as their
+// argument), and a mesh whose points and weights integrate over the children
+template <size_t Dim>
+struct ZernikeJoinCase {
+  Mesh<Dim> parent;
+  Mesh<Dim> lower_child;
+  Mesh<Dim> upper_child;
+  Parity parity;
+  size_t d;
+  ParentFunction<Dim> lower_function;
+  ParentFunction<Dim> upper_function;
+  std::vector<ParentFunction<Dim>> parent_basis;
+  // The angular weights of the parent mesh, for zernike_integral
+  DataVector parent_angular_weights;
+  // A mesh with a Legendre-Gauss radial dimension whose angular points, with
+  // the `quadrature_angular_weights`, integrate the products of the functions
+  // on the children and the basis functions of the parent exactly
+  Mesh<Dim> quadrature_mesh;
+  DataVector quadrature_angular_weights;
+};
+
+// Joining the children is the L2 projection with the measure r^(d - 1) dr:
+// the integral of the product of the joined data and each basis function of
+// the parent over the parent equals the sum of the integrals of the product
+// of the data on the children and the basis function over the children
+template <size_t Dim>
+void check_zernike_join_is_l2_projection(
+    const ZernikeJoinCase<Dim>& join_case) {
+  const auto& [parent, lower_child, upper_child, parity, d, lower_function,
+               upper_function, parent_basis, parent_angular_weights,
+               quadrature_mesh, quadrature_angular_weights] = join_case;
+  CAPTURE(parent);
+  CAPTURE(lower_child);
+  CAPTURE(upper_child);
+  CAPTURE(parity);
+  const auto lower_sizes = [] {
+    auto sizes = make_array<Dim>(SegmentSize::Full);
+    sizes[0] = SegmentSize::LowerHalf;
+    return sizes;
+  }();
+  auto upper_sizes = lower_sizes;
+  upper_sizes[0] = SegmentSize::UpperHalf;
+  const DataVector joined = join_children(
+      lower_function(parent_logical_coordinates(lower_child, lower_sizes)),
+      upper_function(parent_logical_coordinates(upper_child, upper_sizes)),
+      lower_child, upper_child, parent, 0, parity);
+  const auto x_parent = logical_coordinates(parent);
+  // The quadrature over each child: r = (x_parent + 1) / 2, and
+  // dr = dx_quadrature / 4
+  const size_t num_quadrature_points = quadrature_mesh.extents(0);
+  const DataVector& radial_weights =
+      compute_collocation_points_and_weights<Basis::Legendre,
+                                             Quadrature::Gauss>(
+          num_quadrature_points)
+          .second;
+  // The points of the quadrature over each child, and the values of the
+  // function on the child times the quadrature weights at them
+  const auto quadrature_over_child =
+      [&](const ParentFunction<Dim>& child_function,
+          const std::array<SegmentSize, Dim>& sizes) {
+        auto x = parent_logical_coordinates(quadrature_mesh, sizes);
+        DataVector weighted_values = child_function(x);
+        for (size_t a = 0; a < quadrature_angular_weights.size(); ++a) {
+          for (size_t i = 0; i < num_quadrature_points; ++i) {
+            const size_t index = i + num_quadrature_points * a;
+            const double r = 0.5 * (x.get(0)[index] + 1.0);
+            weighted_values[index] *= 0.25 * radial_weights[i] *
+                                      std::pow(r, d - 1) *
+                                      quadrature_angular_weights[a];
+          }
+        }
+        return std::pair{std::move(x), std::move(weighted_values)};
+      };
+  const auto [x_lower, weighted_lower] =
+      quadrature_over_child(lower_function, lower_sizes);
+  const auto [x_upper, weighted_upper] =
+      quadrature_over_child(upper_function, upper_sizes);
+  for (size_t k = 0; k < parent_basis.size(); ++k) {
+    CAPTURE(k);
+    const auto& basis_function = parent_basis[k];
+    const double parent_integral = zernike_integral(
+        joined * basis_function(x_parent), parent.slice_through(0),
+        SegmentSize::Full, d, parent_angular_weights);
+    CHECK(parent_integral ==
+          approx(sum(weighted_lower * basis_function(x_lower)) +
+                 sum(weighted_upper * basis_function(x_upper)))
+              .epsilon(1.e-12)
+              .scale(1.0));
+  }
+}
+
+template <typename Generator>
+void test_zernike_joins(const gsl::not_null<Generator*> generator) {
+  INFO("Joining the children of a Zernike radial dimension");
+  for (const size_t n_r : {2_st, 3_st, 4_st}) {
+    CAPTURE(n_r);
+    // Children with as many points as the parent and more, and an upper child
+    // with fewer, as many as (2 N - 1), and more points than it needs to
+    // represent the parent exactly
+    const std::vector<size_t> lower_extents{n_r, n_r + 1};
+    const std::vector<size_t> upper_extents{2, 2 * n_r - 1, 2 * n_r + 1};
+    for (const size_t lower_n_r : lower_extents) {
+      for (const size_t upper_n_r : upper_extents) {
+        CAPTURE(lower_n_r);
+        CAPTURE(upper_n_r);
+        // The integrands have degree at most
+        // max(2 N_lower - 2, N_upper - 1) + 2 N - 2 + 2 in r
+        const size_t num_quadrature_points =
+            std::max(lower_n_r, (upper_n_r + 1) / 2) + n_r + 1;
+        {
+          INFO("ZernikeB1");
+          for (const auto parity : {Parity::Even, Parity::Odd}) {
+            const size_t m = parity == Parity::Odd ? 1 : 0;
+            const Mesh<3> parent{{{n_r, 1, 1}},
+                                 bases::cartoon_sphere_inner,
+                                 quadratures::cartoon_sphere_inner};
+            const Mesh<3> lower_child{{{lower_n_r, 1, 1}},
+                                      bases::cartoon_sphere_inner,
+                                      quadratures::cartoon_sphere_inner};
+            const Mesh<3> upper_child{{{upper_n_r, 1, 1}},
+                                      bases::cartoon_sphere<>,
+                                      quadratures::cartoon_sphere<>};
+            std::vector<ParentFunction<3>> parent_basis{};
+            for (size_t k = 0; k < n_r - m; ++k) {
+              parent_basis.emplace_back(
+                  [k,
+                   m](const tnsr::I<DataVector, 3, Frame::ElementLogical>& x) {
+                    return basis_function_value(Basis::ZernikeB1, k, m,
+                                                x.get(0));
+                  });
+            }
+            check_zernike_join_is_l2_projection(ZernikeJoinCase<3>{
+                parent, lower_child, upper_child, parity, 1,
+                in_child_coordinates(random_tensor_product_function(
+                                         lower_child, parity, generator),
+                                     SegmentSize::LowerHalf),
+                in_child_coordinates(
+                    random_tensor_product_function(
+                        upper_child, Parity::Uninitialized, generator),
+                    SegmentSize::UpperHalf),
+                std::move(parent_basis), DataVector(1, 1.0),
+                Mesh<3>{{{num_quadrature_points, 1, 1}},
+                        bases::cartoon_sphere<>,
+                        {{Quadrature::Gauss, Quadrature::SphericalSymmetry,
+                          Quadrature::SphericalSymmetry}}},
+                DataVector(1, 1.0)});
+          }
+        }
+        {
+          INFO("ZernikeB2");
+          const size_t n_phi = 4 * n_r - 3;
+          const size_t m_max = n_phi / 2;
+          const auto disk_basis =
+              [](const std::array<size_t, 3>& mode,
+                 const tnsr::I<DataVector, 2, Frame::ElementLogical>& x) {
+                return disk_function(mode, x.get(0), x.get(1));
+              };
+          const auto annulus_basis =
+              [](const std::array<size_t, 3>& mode,
+                 const tnsr::I<DataVector, 2, Frame::ElementLogical>& x) {
+                return DataVector{
+                    compute_basis_function_value<Basis::Legendre>(mode[0],
+                                                                  x.get(0)) *
+                    disk_function({{mode[1], mode[1], mode[2]}},
+                                  DataVector(x.get(0).size(), 1.0), x.get(1))};
+              };
+          std::vector<std::array<size_t, 3>> annulus_modes{};
+          for (const auto& mode : disk_function_modes(m_max, m_max)) {
+            if (mode[0] != mode[1]) {
+              continue;
+            }
+            for (size_t k = 0; k < upper_n_r; ++k) {
+              annulus_modes.push_back({{k, mode[1], mode[2]}});
+            }
+          }
+          std::vector<ParentFunction<2>> parent_basis{};
+          for (const auto& mode : disk_function_modes(2 * n_r - 2, m_max)) {
+            parent_basis.emplace_back(
+                [mode, disk_basis](
+                    const tnsr::I<DataVector, 2, Frame::ElementLogical>& x) {
+                  return disk_basis(mode, x);
+                });
+          }
+          const DataVector angular_weights(
+              n_phi, 2.0 * std::numbers::pi / static_cast<double>(n_phi));
+          check_zernike_join_is_l2_projection(ZernikeJoinCase<2>{
+              disk_mesh(n_r, n_phi), disk_mesh(lower_n_r, n_phi),
+              Mesh<2>{{{upper_n_r, n_phi}},
+                      bases::annulus<>,
+                      quadratures::annulus<>},
+              Parity::Uninitialized, 2,
+              in_child_coordinates<2>(
+                  random_combination<2>(
+                      disk_function_modes(2 * lower_n_r - 2, m_max), disk_basis,
+                      generator),
+                  SegmentSize::LowerHalf),
+              in_child_coordinates<2>(
+                  random_combination<2>(annulus_modes, annulus_basis,
+                                        generator),
+                  SegmentSize::UpperHalf),
+              std::move(parent_basis), angular_weights,
+              Mesh<2>{{{num_quadrature_points, n_phi}},
+                      {{Basis::Legendre, Basis::Fourier}},
+                      {{Quadrature::Gauss, Quadrature::Equiangular}}},
+              angular_weights});
+        }
+        // Balls with N = 4 take too long, since the functions on the children
+        // have many angular modes
+        if (n_r <= 3) {
+          INFO("ZernikeB3");
+          const size_t l_max = 2 * n_r - 2;
+          const size_t lower_l_max = 2 * lower_n_r - 2;
+          const size_t quadrature_l_max = std::max(l_max, lower_l_max);
+          const auto ball_basis =
+              [](const std::array<size_t, 3>& mode,
+                 const tnsr::I<DataVector, 3, Frame::ElementLogical>& x) {
+                return DataVector{
+                    compute_basis_function_value<Basis::ZernikeB3>(
+                        mode[0], mode[1], x.get(0)) *
+                    real_ylm(mode, x.get(1), x.get(2))};
+              };
+          const auto shell_basis =
+              [](const std::array<size_t, 3>& mode,
+                 const tnsr::I<DataVector, 3, Frame::ElementLogical>& x) {
+                return DataVector{compute_basis_function_value<Basis::Legendre>(
+                                      mode[0], x.get(0)) *
+                                  real_ylm(mode, x.get(1), x.get(2))};
+              };
+          std::vector<ParentFunction<3>> parent_basis{};
+          for (const auto& mode : spherical_modes(l_max + 1, l_max, true)) {
+            parent_basis.emplace_back(
+                [mode, ball_basis](
+                    const tnsr::I<DataVector, 3, Frame::ElementLogical>& x) {
+                  return ball_basis(mode, x);
+                });
+          }
+          check_zernike_join_is_l2_projection(ZernikeJoinCase<3>{
+              ball_mesh(n_r), ball_mesh(lower_n_r),
+              Mesh<3>{{{upper_n_r, l_max + 1, 2 * l_max + 1}},
+                      bases::spherical_shell<>,
+                      quadratures::spherical_shell<>},
+              Parity::Uninitialized, 3,
+              in_child_coordinates<3>(
+                  random_combination<3>(
+                      spherical_modes(lower_l_max + 1, lower_l_max, true),
+                      ball_basis, generator),
+                  SegmentSize::LowerHalf),
+              in_child_coordinates<3>(
+                  random_combination<3>(
+                      spherical_modes(upper_n_r, l_max, false), shell_basis,
+                      generator),
+                  SegmentSize::UpperHalf),
+              std::move(parent_basis), spherical_surface_weights(l_max),
+              Mesh<3>{{{num_quadrature_points, quadrature_l_max + 1,
+                        2 * quadrature_l_max + 1}},
+                      bases::spherical_shell<>,
+                      {{Quadrature::Gauss, Quadrature::Gauss,
+                        Quadrature::Equiangular}}},
+              spherical_surface_weights(quadrature_l_max)});
+        }
+      }
+    }
+  }
+}
+
 // If the upper child of a parent with a Zernike radial dimension has fewer
 // than 2 N - 1 radial points, the projection isn't exact, but is the
 // (unweighted) L2 projection in the radial dimension: at each angular point,
@@ -3956,5 +4243,6 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.AmrProjection.Split",
   test_split_to_coarse_upper_child(make_not_null(&generator));
   test_split_variables(make_not_null(&generator));
   test_joins(make_not_null(&generator));
+  test_zernike_joins(make_not_null(&generator));
 }
 }  // namespace Spectral

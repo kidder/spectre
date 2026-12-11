@@ -246,7 +246,7 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  * \par h-refinement of Zernike radial dimensions
  * The radial dimension of a ZernikeB1, ZernikeB2 or ZernikeB3 mesh (a parent,
  * with `Full` segment sizes) can be projected to the two children it is split
- * into (see amr::projectors::child_mesh):
+ * into (see amr::projectors::child_mesh), and back:
  * - The lower child (target size `LowerHalf` in the radial dimension) covers
  *   \f$r \in [0, 1/2]\f$ and has the same mesh as the parent, with at least
  *   as many radial points. It represents the functions of the parent, the
@@ -261,13 +261,22 @@ void project_zernike_b3_balls(gsl::not_null<double*> result_data,
  *   if the upper child has at least \f$2 N - 1\f$ radial points, where
  *   \f$N\f$ is the radial extent of the parent.
  *
+ * The projection from either child (source size `LowerHalf` or `UpperHalf`
+ * in the radial dimension) to its parent (a join) is the L2 projection, with
+ * the measure \f$r^{d-1} \mathrm{d}r\f$ in which the Zernike modes of a
+ * \f$d\f$-dimensional ball are orthogonal (\f$d = 1, 2, 3\f$ for ZernikeB1,
+ * ZernikeB2 and ZernikeB3), of the data on the child to the modes of the
+ * parent, independent of the radial extent of the child. Joining the children
+ * (adding the projections from each child) therefore conserves the integral of
+ * the data over the volume of the parent, and recovers the data on the parent
+ * after an exact split.
+ *
  * The angular dimensions, and for a full cylinder the third dimension, are
- * projected as for p-refinement (the third dimension may also be split). As
- * for p-refinement, a ZernikeB1 dimension needs the `parity` of the data.
- * Massive operands, and the projections from the children to their parent
- * (joins), are not supported. Unsupported projections of a Zernike radial
- * dimension are `ERROR`s (not only `ASSERT`s), because they would otherwise
- * silently give wrong values.
+ * projected as for p-refinement (the third dimension may also be split or
+ * joined). As for p-refinement, a ZernikeB1 dimension needs the `parity` of
+ * the data. Massive operands aren't supported. Unsupported projections of a
+ * Zernike radial dimension are `ERROR`s (not only `ASSERT`s), because they
+ * would otherwise silently give wrong values.
  *
  * `source_sizes` and `target_sizes` carry h-refinement information (which
  * portion of an element the source/target cover); pass `Full` in every

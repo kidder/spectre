@@ -1307,9 +1307,10 @@ void test_project_zernike_b1_face() {
 
 // Projections that aren't supported for meshes with a Zernike radial dimension
 // are ERRORs (also in release builds), because they would otherwise silently
-// give wrong values. AMR can h-refine these radial dimensions, but only the
-// projections from a parent to its children (splits) are supported, not the
-// projections from the children to their parent (joins).
+// give wrong values. AMR can h-refine these radial dimensions: the projections
+// between a parent and its children (splits and joins) are supported, but not
+// for massive operands, and the children must have the right meshes and
+// segment sizes.
 void test_project_zernike_errors() {
   const auto full_2d = make_array<2>(SegmentSize::Full);
   const auto full_3d = make_array<3>(SegmentSize::Full);
@@ -1352,12 +1353,19 @@ void test_project_zernike_errors() {
         Spectral::project(data, source, coarser_target, full_3d, lower_3d,
                           false, Parity::Even),
         Catch::Matchers::ContainsSubstring("at least as many points"));
-    CHECK_THROWS_WITH(Spectral::project(data, source, source, lower_3d, full_3d,
-                                        false, Parity::Even),
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, source, lower_3d, full_3d),
+        Catch::Matchers::ContainsSubstring("must be Even or Odd"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, source, lower_3d, full_3d, true,
+                          Parity::Even),
+        Catch::Matchers::ContainsSubstring("Massive operands can't be"));
+    CHECK_THROWS_WITH(Spectral::project(data, source, source, lower_3d,
+                                        lower_3d, false, Parity::Even),
                       Catch::Matchers::ContainsSubstring(
                           "Unsupported projection of a ZernikeB1 dimension"));
     CHECK_THROWS_WITH(Spectral::project(upper_child_data, upper_child, source,
-                                        upper_3d, full_3d, false, Parity::Even),
+                                        lower_3d, full_3d, false, Parity::Even),
                       Catch::Matchers::ContainsSubstring(
                           "Unsupported projection of a ZernikeB1 dimension"));
     CHECK_THROWS_WITH(Spectral::project(data, source, upper_child, full_3d,
@@ -1380,11 +1388,14 @@ void test_project_zernike_errors() {
         Spectral::project(data, source, coarser_target, full_2d, lower_2d),
         Catch::Matchers::ContainsSubstring("at least as many radial points"));
     CHECK_THROWS_WITH(
-        Spectral::project(data, source, source, lower_2d, full_2d),
+        Spectral::project(data, source, source, lower_2d, full_2d, true),
+        Catch::Matchers::ContainsSubstring("Massive operands can't be"));
+    CHECK_THROWS_WITH(
+        Spectral::project(data, source, source, lower_2d, lower_2d),
         Catch::Matchers::ContainsSubstring(
             "Unsupported projection of a ZernikeB2 disk"));
     CHECK_THROWS_WITH(
-        Spectral::project(annulus_data, annulus, source, upper_2d, full_2d),
+        Spectral::project(annulus_data, annulus, source, lower_2d, full_2d),
         Catch::Matchers::ContainsSubstring(
             "Unsupported projection of a ZernikeB2 disk"));
     CHECK_THROWS_WITH(
@@ -1401,7 +1412,7 @@ void test_project_zernike_errors() {
           {{3, 9, 4}}, bases::full_cylinder<>, quadratures::full_cylinder<>};
       const DataVector cylinder_data(cylinder.number_of_grid_points(), 1.0);
       CHECK_THROWS_WITH(Spectral::project(cylinder_data, cylinder, cylinder,
-                                          lower_3d, full_3d),
+                                          lower_3d, upper_3d),
                         Catch::Matchers::ContainsSubstring(
                             "Unsupported projection of a ZernikeB2 disk"));
     }
@@ -1423,11 +1434,14 @@ void test_project_zernike_errors() {
     CHECK_THROWS_WITH(
         Spectral::project(data, ball, coarser_ball, full_3d, lower_3d),
         Catch::Matchers::ContainsSubstring("at least as many radial points"));
-    CHECK_THROWS_WITH(Spectral::project(data, ball, ball, lower_3d, full_3d),
+    CHECK_THROWS_WITH(
+        Spectral::project(data, ball, ball, lower_3d, full_3d, true),
+        Catch::Matchers::ContainsSubstring("Massive operands can't be"));
+    CHECK_THROWS_WITH(Spectral::project(data, ball, ball, lower_3d, upper_3d),
                       Catch::Matchers::ContainsSubstring(
                           "Unsupported projection of a ZernikeB3 ball"));
     CHECK_THROWS_WITH(
-        Spectral::project(shell_data, shell, ball, upper_3d, full_3d),
+        Spectral::project(shell_data, shell, ball, lower_3d, full_3d),
         Catch::Matchers::ContainsSubstring(
             "Unsupported projection of a ZernikeB3 ball"));
     CHECK_THROWS_WITH(Spectral::project(data, ball, shell, full_3d, full_3d),

@@ -11,6 +11,7 @@
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/Tag.hpp"
@@ -384,7 +385,9 @@ TensorType make_full_cylinder_tensor(const Mesh<3>& mesh,
 // Split the parent element with mesh `parent_mesh` in `split_dim`, with the
 // AMR `flags` (Split in `split_dim`, and p-refinement flags in the other
 // dimensions), and check that each child gets the tensors made by
-// `make_tensor` on its mesh
+// `make_tensor` on its mesh. Then join the children, and check that the parent
+// (with the mesh amr::projectors::parent_mesh gives it) gets the tensors made
+// by `make_tensor` on its mesh.
 template <typename MakeTensor>
 void check_split(const Mesh<3>& parent_mesh,
                  const std::array<domain::Topology, 3>& topologies,
@@ -401,6 +404,11 @@ void check_split(const Mesh<3>& parent_mesh,
       make_tensor(parent_mesh, std::nullopt, 1.0, Tag0{}),
       make_tensor(parent_mesh, std::nullopt, 4.0, Tag1<3>{}),
       make_tensor(parent_mesh, std::nullopt, 8.0, Tag2<3>{})};
+  // The tensors have values up to about 100 and vanish at some points, where
+  // the projection leaves round-off errors of a few 1e-14
+  const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
+  std::unordered_map<ElementId<3>, ElementData> children_data{};
+  std::vector<Mesh<3>> children_meshes{};
   for (const auto side : {Side::Lower, Side::Upper}) {
     CAPTURE(side);
     const auto child_id = parent_id.id_of_child(split_dim, side);
@@ -415,9 +423,6 @@ void check_split(const Mesh<3>& parent_mesh,
     db::mutate_apply<
         amr::projectors::ProjectTensors<3, tmpl::list<Tag0, Tag1<3>, Tag2<3>>>>(
         make_not_null(&box), parent_data);
-    // The tensors have values up to about 100 and vanish at some points, where
-    // the projection leaves round-off errors of a few 1e-14
-    const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
     CHECK_ITERABLE_CUSTOM_APPROX(db::get<Tag0>(box),
                                  make_tensor(child_mesh, side, 1.0, Tag0{}),
                                  custom_approx);
@@ -427,14 +432,43 @@ void check_split(const Mesh<3>& parent_mesh,
     CHECK_ITERABLE_CUSTOM_APPROX(db::get<Tag2<3>>(box),
                                  make_tensor(child_mesh, side, 8.0, Tag2<3>{}),
                                  custom_approx);
+    children_meshes.push_back(child_mesh);
+    children_data.emplace(
+        child_id, ElementData{Element<3>{child_id, {}, topologies}, child_mesh,
+                              db::get<Tag0>(box), db::get<Tag1<3>>(box),
+                              db::get<Tag2<3>>(box)});
+  }
+  {
+    INFO("Join the children");
+    const auto joined_mesh = amr::projectors::parent_mesh(children_meshes);
+    CAPTURE(joined_mesh);
+    auto box = db::create<
+        db::AddSimpleTags<domain::Tags::Mesh<3>, domain::Tags::Element<3>, Tag0,
+                          Tag1<3>, Tag2<3>>>(
+        joined_mesh, Element<3>{parent_id, {}, topologies},
+        typename Tag0::type{}, typename Tag1<3>::type{},
+        typename Tag2<3>::type{});
+    db::mutate_apply<
+        amr::projectors::ProjectTensors<3, tmpl::list<Tag0, Tag1<3>, Tag2<3>>>>(
+        make_not_null(&box), children_data);
+    CHECK_ITERABLE_CUSTOM_APPROX(
+        db::get<Tag0>(box), make_tensor(joined_mesh, std::nullopt, 1.0, Tag0{}),
+        custom_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(
+        db::get<Tag1<3>>(box),
+        make_tensor(joined_mesh, std::nullopt, 4.0, Tag1<3>{}), custom_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(
+        db::get<Tag2<3>>(box),
+        make_tensor(joined_mesh, std::nullopt, 8.0, Tag2<3>{}), custom_approx);
   }
 }
 
 // Split a bases::cartoon_sphere_inner element in its ZernikeB1 radial
-// dimension: the lower child keeps the ZernikeB1 mesh, and the upper child gets
-// a Legendre radial dimension with 2 N - 1 points (see
+// dimension, and join the children: the lower child keeps the ZernikeB1 mesh,
+// and the upper child gets a Legendre radial dimension with 2 N - 1 points (see
 // amr::projectors::child_mesh), which represents the data exactly. The
-// projection to both children depends on the parity of each tensor component.
+// projections between the parent and both children depend on the parity of
+// each tensor component.
 void test_split_cartoon_sphere_inner() {
   const auto make_tensor =
       []<typename Tag>(const Mesh<3>& mesh, const std::optional<Side>& side,
