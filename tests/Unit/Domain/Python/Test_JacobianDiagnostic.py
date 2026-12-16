@@ -26,7 +26,8 @@ class TestJacobianDiagnostic(unittest.TestCase):
         expected_jac_diag = tnsr.I[DataVector, 1, Frame.ElementLogical](
             num_points=4, fill=0.0
         )
-        npt.assert_allclose(jac_diag, expected_jac_diag)
+        # The numerical Jacobian is exact only up to round-off
+        npt.assert_allclose(jac_diag, expected_jac_diag, atol=1e-14)
 
 
 if __name__ == "__main__":

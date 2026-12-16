@@ -3,6 +3,7 @@
 
 #include "Framework/TestingFramework.hpp"
 
+#include <array>
 #include <cstddef>
 
 #include "DataStructures/DataVector.hpp"
@@ -14,6 +15,7 @@
 #include "NumericalAlgorithms/Spectral/NodalToModalMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "NumericalAlgorithms/Spectral/QuadratureWeights.hpp"
+#include "Utilities/Gsl.hpp"
 
 namespace {
 
@@ -70,6 +72,67 @@ SPECTRE_TEST_CASE("Unit.Numerical.Spectral.LegendreGauss.PointsAndWeights",
         DataVector{{0.236926885056189, 0.478628670499366, 0.568888888888889,
                     0.478628670499366, 0.236926885056189}});
   }
+}
+
+namespace {
+
+// Checks the points and weights of the `num_points`-point rule to near
+// round-off (relative to each value), against references computed with 40
+// significant digits (with mpmath, by Newton iteration for the roots of
+// P_n and w = 2 / ((1 - x^2) P_n'(x)^2)). The non-negative points are listed
+// in increasing order; the others follow by symmetry.
+template <size_t NumNonNegative>
+void test_points_and_weights_to_round_off(
+    const size_t num_points,
+    const std::array<double, NumNonNegative>& expected_points,
+    const std::array<double, NumNonNegative>& expected_weights) {
+  CAPTURE(num_points);
+  const auto& points =
+      Spectral::collocation_points<Spectral::Basis::Legendre,
+                                   Spectral::Quadrature::Gauss>(num_points);
+  const auto& weights =
+      Spectral::quadrature_weights<Spectral::Basis::Legendre,
+                                   Spectral::Quadrature::Gauss>(num_points);
+  // A few ulp of each value (the error was up to about 200 ulp for the
+  // weights when they were computed from P_n' in double precision)
+  Approx relative_approx = Approx::custom().epsilon(1.0e-15).scale(0.0);
+  for (size_t i = 0; i < NumNonNegative; ++i) {
+    CAPTURE(i);
+    const size_t upper = num_points - NumNonNegative + i;
+    const size_t lower = NumNonNegative - 1 - i;
+    CHECK(points[upper] == relative_approx(gsl::at(expected_points, i)));
+    CHECK(points[lower] == relative_approx(-gsl::at(expected_points, i)));
+    CHECK(weights[upper] == relative_approx(gsl::at(expected_weights, i)));
+    CHECK(weights[lower] == relative_approx(gsl::at(expected_weights, i)));
+  }
+}
+
+}  // namespace
+
+SPECTRE_TEST_CASE(
+    "Unit.Numerical.Spectral.LegendreGauss.PointsAndWeightsToRoundOff",
+    "[NumericalAlgorithms][Spectral][Unit]") {
+  test_points_and_weights_to_round_off<6>(
+      12,
+      {{1.2523340851146891547e-1, 3.6783149899818019375e-1,
+        5.873179542866174473e-1, 7.6990267419430468704e-1,
+        9.0411725637047485668e-1, 9.8156063424671925069e-1}},
+      {{2.49147045813402785e-1, 2.3349253653835480876e-1,
+        2.0316742672306592175e-1, 1.6007832854334622633e-1,
+        1.0693932599531843096e-1, 4.7175336386511827195e-2}});
+  test_points_and_weights_to_round_off<11>(
+      21,
+      {{0.0, 1.4556185416089509094e-1, 2.880213168024010966e-1,
+        4.2434212020743878357e-1, 5.5161883588721980706e-1,
+        6.6713880419741231931e-1, 7.6843996347567790862e-1,
+        8.5336336458331728365e-1, 9.2009933415040082879e-1,
+        9.6722683856630629432e-1, 9.9375217062038950026e-1}},
+      {{1.4608113364969042719e-1, 1.4452440398997005906e-1,
+        1.3988739479107315472e-1, 1.3226893863333746178e-1,
+        1.218314160537285342e-1, 1.0879729916714837766e-1,
+        9.3444423456033861553e-2, 7.6100113628379302017e-2,
+        5.7134425426857208284e-2, 3.69537897708524938e-2,
+        1.6017228257774333324e-2}});
 }
 
 namespace {

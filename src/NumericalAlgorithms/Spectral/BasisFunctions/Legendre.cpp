@@ -1,9 +1,9 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
+#include <array>
 #include <cmath>
 #include <cstddef>
-#include <limits>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -83,42 +83,109 @@ double compute_basis_function_normalization_square<Basis::Legendre>(
 // Algorithms to compute Legendre-Gauss quadrature
 
 namespace {
-struct LegendrePolynomialAndDerivative {
-  LegendrePolynomialAndDerivative(size_t poly_degree, double x);
-  double L;
-  double dL;
+// The unevaluated sum hi + lo of two doubles, with |lo| <= ulp(hi) / 2, which
+// carries about 32 significant digits ("double-double" arithmetic, Dekker
+// 1971). The error-free transformations need a fused multiply-add.
+struct DoubleDouble {
+  double hi;
+  double lo;
 };
 
-LegendrePolynomialAndDerivative::LegendrePolynomialAndDerivative(
-    const size_t poly_degree, const double x) {
-  // Algorithm 22 in Kopriva, p. 63
-  // The cases where `poly_degree` is `0` or `1` are omitted because they are
-  // never used.
-  double L_N_minus_2 = 1.;
-  double L_N_minus_1 = x;
-  double dL_N_minus_2 = 0.;
-  double dL_N_minus_1 = 1.;
-  double L_N = std::numeric_limits<double>::signaling_NaN();
-  double dL_N = std::numeric_limits<double>::signaling_NaN();
-  for (size_t k = 2; k <= poly_degree; k++) {
-    L_N = ((2. * k - 1.) * x * L_N_minus_1 - (k - 1.) * L_N_minus_2) / k;
-    dL_N = dL_N_minus_2 + (2. * k - 1.) * L_N_minus_1;
-    L_N_minus_2 = L_N_minus_1;
-    L_N_minus_1 = L_N;
-    dL_N_minus_2 = dL_N_minus_1;
-    dL_N_minus_1 = dL_N;
-  }
-  L = L_N;
-  dL = dL_N;
+// a + b for |a| >= |b| (or a = 0)
+DoubleDouble quick_two_sum(const double a, const double b) {
+  const double sum = a + b;
+  return {sum, b - (sum - a)};
 }
 
+DoubleDouble two_sum(const double a, const double b) {
+  const double sum = a + b;
+  const double b_virtual = sum - a;
+  return {sum, (a - (sum - b_virtual)) + (b - b_virtual)};
+}
+
+DoubleDouble times(const DoubleDouble& a, const double b) {
+  const double product = a.hi * b;
+  const double error = std::fma(a.hi, b, -product);
+  return quick_two_sum(product, std::fma(a.lo, b, error));
+}
+
+DoubleDouble minus(const DoubleDouble& a, const DoubleDouble& b) {
+  const DoubleDouble difference = two_sum(a.hi, -b.hi);
+  return quick_two_sum(difference.hi, difference.lo + (a.lo - b.lo));
+}
+
+DoubleDouble divided_by(const DoubleDouble& a, const double b) {
+  const double quotient = a.hi / b;
+  // The remainder a - quotient * b, where a.hi - quotient * b is exact
+  const double remainder = (std::fma(-quotient, b, a.hi)) + a.lo;
+  return quick_two_sum(quotient, remainder / b);
+}
+
+// P_n(x), P_{n-1}(x) and P_{n-2}(x) for n >= 2, from the three-term recurrence
+// in double-double arithmetic, so that they have full double precision even
+// where the recurrence in double loses a few digits to round-off (which grows
+// with n).
+std::array<DoubleDouble, 3> legendre_values(const size_t n, const double x) {
+  ASSERT(n >= 2, "Expected n >= 2, got " << n);
+  DoubleDouble l_k_minus_2{0.0, 0.0};
+  DoubleDouble l_k_minus_1{1.0, 0.0};
+  DoubleDouble l_k{x, 0.0};
+  for (size_t k = 2; k <= n; ++k) {
+    const auto kk = static_cast<double>(k);
+    const DoubleDouble l_k_plus_1 =
+        divided_by(minus(times(times(l_k, x), 2.0 * kk - 1.0),
+                         times(l_k_minus_1, kk - 1.0)),
+                   kk);
+    l_k_minus_2 = l_k_minus_1;
+    l_k_minus_1 = l_k;
+    l_k = l_k_plus_1;
+  }
+  return {{l_k, l_k_minus_1, l_k_minus_2}};
+}
+
+// The node and weight of the Legendre-Gauss quadrature with `num_points`
+// points whose node is close to `node_estimate` (within a few ulp).
+//
+// The weight is w = 2 / ((1 - x^2) P_n'(x)^2) = 2 (1 - x^2) / g(x)^2 with
+// g(x) = (1 - x^2) P_n'(x) = n (P_{n-1}(x) - x P_n(x)). Unlike P_n', g is
+// stationary at the nodes (g' = -n (n + 1) P_n by Legendre's equation), so the
+// rounding of the node doesn't change g to first order. The factor 1 - x^2
+// still depends on the node, which is accurate only to round-off (with
+// relative error up to about n^2 eps in 1 - x^2 near the ends of the
+// interval), so it is corrected to first order with the Newton step
+// dx = -P_n / P_n' = -(1 - x^2) P_n / g to the exact node:
+// 1 - (x + dx)^2 = (1 - x^2) (1 + 2 x P_n / g). These need P_n and P_{n-1}
+// with full precision at the (rounded) node, which `legendre_values`
+// provides.
+// The node is also refined by one Newton step.
+std::pair<double, double> legendre_gauss_node_and_weight(
+    const size_t num_points, const double node_estimate) {
+  const auto n = static_cast<double>(num_points);
+  const auto evaluate = [&num_points, &n](const double x) {
+    const auto values = legendre_values(num_points, x);
+    const DoubleDouble& p_n = values[0];
+    const DoubleDouble g = times(minus(values[1], times(p_n, x)), n);
+    return std::pair{p_n.hi + p_n.lo, g.hi + g.lo};
+  };
+  const auto [p_estimate, g_estimate] = evaluate(node_estimate);
+  const double node = node_estimate - (1.0 - node_estimate) *
+                                          (1.0 + node_estimate) * p_estimate /
+                                          g_estimate;
+  const auto [p_n, g] = node == node_estimate
+                            ? std::pair{p_estimate, g_estimate}
+                            : evaluate(node);
+  const double weight = 2.0 * (1.0 - node) * (1.0 + node) / square(g) *
+                        (1.0 + 2.0 * node * p_n / g);
+  return {node, weight};
+}
 }  // namespace
 
 template <>
 std::pair<DataVector, DataVector>
 compute_collocation_points_and_weights<Basis::Legendre, Quadrature::Gauss>(
     const size_t num_points) {
-  // Algorithm 23 in Kopriva, p.64
+  // Algorithm 23 in Kopriva, p.64, with the weights (and a refinement of the
+  // nodes) from `legendre_gauss_node_and_weight`
   ASSERT(num_points >= 1,
          "Legendre-Gauss quadrature requires at least one collocation point.");
   const size_t poly_degree = num_points - 1;
@@ -136,11 +203,10 @@ compute_collocation_points_and_weights<Basis::Legendre, Quadrature::Gauss>(
       break;
     default:
       for (size_t j = 0; j <= (poly_degree + 1) / 2 - 1; j++) {
-        const double logical_coord =
+        const double root_estimate =
             RootFinder::toms748(
-                [poly_degree](const double coord) {
-                  return LegendrePolynomialAndDerivative(poly_degree + 1, coord)
-                      .L;
+                [num_points](const double coord) {
+                  return compute_basis_function_value_impl(num_points, coord);
                 },
                 -cos((2. * static_cast<double>(j)) * M_PI /
                      (2. * static_cast<double>(poly_degree) + 2.)),
@@ -148,17 +214,16 @@ compute_collocation_points_and_weights<Basis::Legendre, Quadrature::Gauss>(
                      (2. * static_cast<double>(poly_degree) + 2.)),
                 0.0, 6.0e-16)
                 .value();
-        const LegendrePolynomialAndDerivative L_and_dL(poly_degree + 1,
-                                                       logical_coord);
-        x[j] = logical_coord;
-        x[poly_degree - j] = -logical_coord;
-        w[j] = w[poly_degree - j] =
-            2. / (1. - square(logical_coord)) / square(L_and_dL.dL);
+        const auto [node, weight] =
+            legendre_gauss_node_and_weight(num_points, root_estimate);
+        x[j] = node;
+        x[poly_degree - j] = -node;
+        w[j] = w[poly_degree - j] = weight;
       }
       if (poly_degree % 2 == 0) {
-        const LegendrePolynomialAndDerivative L_and_dL(poly_degree + 1, 0.);
         x[poly_degree / 2] = 0.;
-        w[poly_degree / 2] = 2. / square(L_and_dL.dL);
+        w[poly_degree / 2] =
+            legendre_gauss_node_and_weight(num_points, 0.).second;
       }
       break;
   }
@@ -168,43 +233,58 @@ compute_collocation_points_and_weights<Basis::Legendre, Quadrature::Gauss>(
 // Algorithms to compute Legendre-Gauss-Lobatto quadrature
 
 namespace {
-struct EvaluateQandL {
-  EvaluateQandL(size_t poly_degree, double x);
-  double q;
-  double L;
-};
-
-EvaluateQandL::EvaluateQandL(const size_t poly_degree, const double x) {
-  // Algorithm 24 in Kopriva, p. 65
-  // Note: Book has errors in last 4 lines, corrected in errata on website
-  // https://www.math.fsu.edu/~kopriva/publications/errata.pdf
+// q(x) = P_{N+1}(x) - P_{N-1}(x), whose roots are the Legendre-Gauss-Lobatto
+// nodes (the interior ones are the roots of P_N', and q = (x^2 - 1) P_N'
+// (2N + 1) / (N (N + 1))). Algorithm 24 in Kopriva, p. 65 (with the errata at
+// https://www.math.fsu.edu/~kopriva/publications/errata.pdf).
+double lobatto_q(const size_t poly_degree, const double x) {
   ASSERT(poly_degree >= 2, "Polynomial degree must be at least two.");
-  double L_n_minus_2 = 1.;
-  double L_n_minus_1 = x;
-  double L_prime_n_minus_2 = 0.;
-  double L_prime_n_minus_1 = 1.;
-  double L_n = std::numeric_limits<double>::signaling_NaN();
-  for (size_t k = 2; k <= poly_degree; k++) {
-    L_n = ((2. * k - 1.) * x * L_n_minus_1 - (k - 1.) * L_n_minus_2) / k;
-    const double L_prime_n = L_prime_n_minus_2 + (2. * k - 1.) * L_n_minus_1;
-    L_n_minus_2 = L_n_minus_1;
-    L_n_minus_1 = L_n;
-    L_prime_n_minus_2 = L_prime_n_minus_1;
-    L_prime_n_minus_1 = L_prime_n;
+  double l_k_minus_2 = 0.;
+  double l_k_minus_1 = 1.;
+  double l_k = x;
+  for (size_t k = 2; k <= poly_degree + 1; k++) {
+    const auto kk = static_cast<double>(k);
+    const double l_k_plus_1 =
+        ((2. * kk - 1.) * x * l_k - (kk - 1.) * l_k_minus_1) / kk;
+    l_k_minus_2 = l_k_minus_1;
+    l_k_minus_1 = l_k;
+    l_k = l_k_plus_1;
   }
-  const size_t k = poly_degree + 1;
-  const double L_n_plus_1 =
-      ((2. * k - 1.) * x * L_n - (k - 1.) * L_n_minus_2) / k;
-  q = L_n_plus_1 - L_n_minus_2;
-  L = L_n;
+  // P_{N+1} - P_{N-1}
+  return l_k - l_k_minus_2;
 }
 
+// The node and weight of the Legendre-Gauss-Lobatto quadrature with
+// `poly_degree` + 1 points whose (interior) node is close to `node_estimate`
+// (within a few ulp).
+//
+// The weight is w = 2 / (N (N + 1) P_N(x)^2), with N = `poly_degree`. P_N is
+// stationary at the interior nodes (they are the roots of P_N'), so the
+// rounding of the node doesn't change the weight to first order, but P_N
+// needs full precision at the (rounded) node, which `legendre_values`
+// provides. The node is also refined by one Newton step on
+// q = P_{N+1} - P_{N-1}, with q' = (2N + 1) P_N.
+std::pair<double, double> legendre_gauss_lobatto_node_and_weight(
+    const size_t poly_degree, const double node_estimate) {
+  const auto n = static_cast<double>(poly_degree);
+  const auto evaluate = [&poly_degree](const double x) {
+    const auto values = legendre_values(poly_degree + 1, x);
+    const DoubleDouble q = minus(values[0], values[2]);
+    return std::pair{values[1].hi + values[1].lo, q.hi + q.lo};
+  };
+  const auto [p_estimate, q_estimate] = evaluate(node_estimate);
+  const double node =
+      node_estimate - q_estimate / ((2.0 * n + 1.0) * p_estimate);
+  const double p_n = node == node_estimate ? p_estimate : evaluate(node).first;
+  return {node, 2.0 / (n * (n + 1.0) * square(p_n))};
+}
 }  // namespace
 
 template <>
 std::pair<DataVector, DataVector> compute_collocation_points_and_weights<
     Basis::Legendre, Quadrature::GaussLobatto>(const size_t num_points) {
-  // Algorithm 25 in Kopriva, p. 66
+  // Algorithm 25 in Kopriva, p. 66, with the weights (and a refinement of the
+  // nodes) from `legendre_gauss_lobatto_node_and_weight`
   ASSERT(num_points >= 2,
          "Legendre-Gauss-Lobatto quadrature requires at least two collocation "
          "points.");
@@ -222,10 +302,10 @@ std::pair<DataVector, DataVector> compute_collocation_points_and_weights<
       x[poly_degree] = 1.;
       w[0] = w[poly_degree] = 2. / (poly_degree * (poly_degree + 1.));
       for (size_t j = 1; j < (poly_degree + 1) / 2; j++) {
-        const double logical_coord =
+        const double root_estimate =
             RootFinder::toms748(
                 [poly_degree](const double coord) {
-                  return EvaluateQandL(poly_degree, coord).q;
+                  return lobatto_q(poly_degree, coord);
                 },
                 -cos((static_cast<double>(j) - 0.25) * M_PI /
                          static_cast<double>(poly_degree) -
@@ -237,18 +317,16 @@ std::pair<DataVector, DataVector> compute_collocation_points_and_weights<
                               (static_cast<double>(j) + 0.75))),
                 0.0, 6.0e-16)
                 .value();
-        const EvaluateQandL q_and_L(poly_degree, logical_coord);
-        x[j] = logical_coord;
-        x[poly_degree - j] = -logical_coord;
-        w[j] = w[poly_degree - j] =
-            2. / (poly_degree * (poly_degree + 1.) * square(q_and_L.L));
+        const auto [node, weight] =
+            legendre_gauss_lobatto_node_and_weight(poly_degree, root_estimate);
+        x[j] = node;
+        x[poly_degree - j] = -node;
+        w[j] = w[poly_degree - j] = weight;
       }
       if (poly_degree % 2 == 0) {
-        const EvaluateQandL q_and_L(poly_degree, 0.);
         x[poly_degree / 2] = 0.;
         w[poly_degree / 2] =
-            2. / (static_cast<double>(poly_degree) *
-                  (static_cast<double>(poly_degree) + 1.) * square(q_and_L.L));
+            legendre_gauss_lobatto_node_and_weight(poly_degree, 0.).second;
       }
       break;
   }
