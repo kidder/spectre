@@ -11,6 +11,7 @@
 #include <numbers>
 #include <ostream>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/ApplyMatrices.hpp"
@@ -869,6 +870,225 @@ Matrix zernike_radial_split_matrix(const size_t m, const size_t source_n_r,
   return synthesis * analysis * mode_values(quadrature_points) * nodal_to_modal;
 }
 
+// The coefficients of the recurrence Q_{n+2} = (a r^2 + b) Q_n - c Q_{n-2}
+// of the Zernike radial polynomials Q_n^m (with n = m, m + 2, ... and
+// Q_m^m = r^m) of Matsushima & Marcus (1995), as in
+// BasisFunctions/Zernike.cpp, with beta = d - 1 in d dimensions
+struct ZernikeRecurrenceCoefficients {
+  double a;
+  double b;
+  double c;
+};
+
+ZernikeRecurrenceCoefficients zernike_recurrence_coefficients(const double beta,
+                                                              const size_t n,
+                                                              const size_t m) {
+  const auto nn = static_cast<double>(n);
+  const auto mm = static_cast<double>(m);
+  if (n == m) {
+    return {0.5 * (2.0 * mm + beta + 3.0), -0.5 * (2.0 * mm + beta + 1.0), 0.0};
+  }
+  const double denominator =
+      (nn - mm + 2.0) * (nn + mm + beta + 1.0) * (2.0 * nn + beta - 1.0);
+  return {(2.0 * nn + beta + 1.0) * (2.0 * nn + beta - 1.0) *
+              (2.0 * nn + beta + 3.0) / denominator,
+          -(2.0 * nn + beta + 1.0) *
+              (2.0 * nn * (nn + beta + 1.0) + 2.0 * mm * (mm + beta - 1.0) +
+               (beta - 1.0) * (beta + 1.0)) /
+              denominator,
+          (nn - mm) * (nn + mm + beta - 1.0) * (2.0 * nn + beta + 3.0) /
+              denominator};
+}
+
+// The norm sqrt(int_0^1 Q_n^m(r)^2 r^(d - 1) dr), so that Q_n^m / norm is the
+// (orthonormal) Zernike basis function R_n^m (BasisFunctions/Zernike.cpp)
+double zernike_norm(const double beta, const size_t n, const size_t m) {
+  double norm_squared = 0.5 / (static_cast<double>(m) + 0.5 + 0.5 * beta);
+  for (size_t i = m + 2; i <= n; i += 2) {
+    const auto ii = static_cast<double>(i);
+    norm_squared *= (2.0 * ii + beta - 3.0) / (2.0 * ii + beta + 1.0);
+  }
+  return std::sqrt(norm_squared);
+}
+
+// The moments int_0^(1/2) Q_{m+2k}(r) R_j(2r) r^(d - 1) dr of the parent's
+// modes against the basis functions R_j = R_{m+2j}^m of the lower child (in
+// the child's coordinate r_c = 2r), for k < `num_parent_modes` and
+// j < `num_child_modes`.
+//
+// The recurrence of the Q_n^m in the parent index k multiplies by
+// r^2 = r_c^2 / 4, which maps each basis function of the child to its
+// neighbors, r_c^2 R_j = t_up R_{j+1} + t_diag R_j + t_down R_{j-1} (from the
+// same recurrence), so the moments mu_j(f) = int_0^(1/2) f R_j(2r) r^(d-1) dr
+// satisfy mu_j(r^2 f) = (t_up(j) mu_{j+1}(f) + t_diag(j) mu_j(f)
+// + t_down(j) mu_{j-1}(f)) / 4. The recurrence starts from
+// Q_m^m = r^m = (r_c / 2)^m, whose only nonzero moment is
+// mu_0 = 2^-(m + d) norm(Q_m^m), and each step needs one more column than the
+// next. Since r <= 1/2 on the child, it is stable.
+std::vector<std::vector<double>> zernike_lower_child_moments(
+    const double beta, const size_t d, const size_t m,
+    const size_t num_parent_modes, const size_t num_child_modes) {
+  const size_t width = num_child_modes + num_parent_modes - 1;
+  std::vector<double> t_up(width);
+  std::vector<double> t_diag(width);
+  std::vector<double> t_down(width, 0.0);
+  for (size_t j = 0; j < width; ++j) {
+    const size_t n = m + 2 * j;
+    const auto [a, b, c] = zernike_recurrence_coefficients(beta, n, m);
+    const double norm = zernike_norm(beta, n, m);
+    t_up[j] = zernike_norm(beta, n + 2, m) / (a * norm);
+    t_diag[j] = -b / a;
+    if (j > 0) {
+      t_down[j] = c * zernike_norm(beta, n - 2, m) / (a * norm);
+    }
+  }
+  std::vector<std::vector<double>> moments(num_parent_modes);
+  moments[0].assign(width, 0.0);
+  moments[0][0] =
+      std::ldexp(zernike_norm(beta, m, m), -static_cast<int>(m + d));
+  for (size_t k = 0; k + 1 < num_parent_modes; ++k) {
+    const auto [a, b, c] = zernike_recurrence_coefficients(beta, m + 2 * k, m);
+    std::vector<double> next(moments[k].size() - 1);
+    const std::vector<double>& current = moments[k];
+    for (size_t j = 0; j < next.size(); ++j) {
+      const double times_r_squared =
+          0.25 * (t_up[j] * current[j + 1] + t_diag[j] * current[j] +
+                  (j == 0 ? 0.0 : t_down[j] * current[j - 1]));
+      next[j] = a * times_r_squared + b * current[j] -
+                (k == 0 ? 0.0 : c * moments[k - 1][j]);
+    }
+    moments[k + 1] = std::move(next);
+  }
+  for (auto& row : moments) {
+    row.resize(num_child_modes);
+  }
+  return moments;
+}
+
+// The moments int_(1/2)^1 r^power f P_j(4r - 3) dr from the moments
+// int_(1/2)^1 f P_j(4r - 3) dr against the Legendre basis of the upper child
+// (in the child's coordinate y = 4r - 3), using r = (y + 3) / 4 and
+// y P_j = ((j + 1) P_{j+1} + j P_{j-1}) / (2j + 1). Each power of r needs one
+// more column, so the result has `power` columns fewer.
+std::vector<double> legendre_moments_times_r(std::vector<double> moments,
+                                             const size_t power) {
+  for (size_t p = 0; p < power; ++p) {
+    std::vector<double> next(moments.size() - 1);
+    for (size_t j = 0; j < next.size(); ++j) {
+      const auto jj = static_cast<double>(j);
+      next[j] = 0.25 * (((jj + 1.0) * moments[j + 1] +
+                         (j == 0 ? 0.0 : jj * moments[j - 1])) /
+                            (2.0 * jj + 1.0) +
+                        3.0 * moments[j]);
+    }
+    moments = std::move(next);
+  }
+  return moments;
+}
+
+// The moments int_(1/2)^1 f_k(r) P_j(4r - 3) dr of f_k = Q_{m+2k} r^(d - 1)
+// against the Legendre basis of the upper child (in the child's coordinate
+// y = 4r - 3), for k < `num_parent_modes` and j < `num_child_modes`.
+//
+// The recurrence of the Q_n^m in the parent index k multiplies by r^2, which
+// `legendre_moments_times_r` applies to the moments (stably, since
+// r <= 1). It starts from f_0 = r^(m + d - 1), whose moments follow from
+// int_(1/2)^1 P_j(4r - 3) dr = delta_j0 / 2. But f_0 is only 2^-(m + d - 1)
+// times its maximum at r = 1/2, so the (absolute) round-off of its moments,
+// about eps max|f_0|, is a large relative error near r = 1/2, which the
+// recurrence (whose solution Q_n^m grows fastest there) preserves while
+// f_k(1/2) grows to the size of max|f_k|: for m = 20 the moments would lose
+// about five digits. So the recurrence instead carries
+// h_k = f_k / r^(s_k), with s_k chosen so that h_k is about as large near
+// r = 1/2 as its maximum, and h_{k+1} = (a r^2 + b) r^(s_k - s_{k+1}) h_k
+// - c r^(s_{k-1} - s_{k+1}) h_{k-1}. The powers s_k don't increase with k (the
+// Q_n^m flatten as n grows), so the recurrence only multiplies by powers of
+// r, and so does the final f_k = r^(s_k) h_k. The s_k follow from the values
+// of f_k on a grid, which the same recurrence gives.
+std::vector<std::vector<double>> zernike_upper_child_moments(
+    const double beta, const size_t d, const size_t m,
+    const size_t num_parent_modes, const size_t num_child_modes) {
+  const size_t max_power = m + d - 1;
+  // s_k: the largest power of 2 by which |f_k| near r = 1/2 (on [1/2, 0.55])
+  // is below its maximum (on [1/2, 1]), and at most s_{k-1}
+  std::vector<size_t> powers(num_parent_modes);
+  {
+    constexpr size_t num_grid_points = 65;
+    std::vector<double> r(num_grid_points);
+    std::vector<double> measure(num_grid_points);
+    std::vector<double> q(num_grid_points);
+    std::vector<double> q_previous(num_grid_points, 0.0);
+    for (size_t i = 0; i < num_grid_points; ++i) {
+      r[i] = 0.5 + 0.5 * static_cast<double>(i) /
+                       static_cast<double>(num_grid_points - 1);
+      measure[i] = std::pow(r[i], static_cast<double>(d - 1));
+      q[i] = std::pow(r[i], static_cast<double>(m));
+    }
+    size_t power = max_power;
+    for (size_t k = 0; k < num_parent_modes; ++k) {
+      if (k > 0) {
+        const auto [a, b, c] =
+            zernike_recurrence_coefficients(beta, m + 2 * (k - 1), m);
+        for (size_t i = 0; i < num_grid_points; ++i) {
+          const double q_next =
+              (a * square(r[i]) + b) * q[i] - (k > 1 ? c * q_previous[i] : 0.0);
+          q_previous[i] = q[i];
+          q[i] = q_next;
+        }
+      }
+      double max_value = 0.0;
+      double max_value_near_half = 0.0;
+      for (size_t i = 0; i < num_grid_points; ++i) {
+        const double value = std::abs(q[i]) * measure[i];
+        max_value = std::max(max_value, value);
+        if (r[i] <= 0.55) {
+          max_value_near_half = std::max(max_value_near_half, value);
+        }
+      }
+      if (max_value_near_half > 0.0) {
+        power = std::min(power, static_cast<size_t>(std::floor(std::log2(
+                                    max_value / max_value_near_half))));
+      }
+      powers[k] = power;
+    }
+  }
+  // Row k of h needs num_child_modes + s_k columns for the final
+  // multiplication by r^(s_k), and 2 more for each later step
+  std::vector<std::vector<double>> h(num_parent_modes);
+  {
+    std::vector<double> moments_of_one(
+        num_child_modes + 2 * (num_parent_modes - 1) + max_power + 1, 0.0);
+    moments_of_one[0] = 0.5;
+    h[0] = legendre_moments_times_r(std::move(moments_of_one),
+                                    max_power - powers[0]);
+  }
+  for (size_t k = 0; k + 1 < num_parent_modes; ++k) {
+    const auto [a, b, c] = zernike_recurrence_coefficients(beta, m + 2 * k, m);
+    const std::vector<double> shifted =
+        legendre_moments_times_r(h[k], powers[k] - powers[k + 1]);
+    const std::vector<double> times_r_squared =
+        legendre_moments_times_r(shifted, 2);
+    std::vector<double> next(times_r_squared.size());
+    for (size_t j = 0; j < next.size(); ++j) {
+      next[j] = a * times_r_squared[j] + b * shifted[j];
+    }
+    if (k > 0) {
+      const std::vector<double> previous =
+          legendre_moments_times_r(h[k - 1], powers[k - 1] - powers[k + 1]);
+      for (size_t j = 0; j < next.size(); ++j) {
+        next[j] -= c * previous[j];
+      }
+    }
+    h[k + 1] = std::move(next);
+  }
+  std::vector<std::vector<double>> moments(num_parent_modes);
+  for (size_t k = 0; k < num_parent_modes; ++k) {
+    moments[k] = legendre_moments_times_r(h[k], powers[k]);
+    moments[k].resize(num_child_modes);
+  }
+  return moments;
+}
+
 // The matrix that projects data with angular index m on a child of a radial
 // dimension with a Zernike basis (ZernikeB1, B2 or B3, in d = 1, 2 or 3
 // dimensions) to the parent with `parent_n_r` (GaussRadauUpper) points: the
@@ -877,10 +1097,13 @@ Matrix zernike_radial_split_matrix(const size_t m, const size_t source_n_r,
 // parent) to the modes R_n^m (n = m, m + 2, ... <= 2 N - 2) of the parent. The
 // lower child (`LowerHalf`, r in [0, 1/2]) has the same Zernike basis and the
 // upper child (`UpperHalf`, r in [1/2, 1]) a Legendre basis. The coefficients
-// of the parent are c_n = (R_n^m, u) / (R_n^m, R_n^m), and a Gauss quadrature
-// in r integrates the (polynomial) integrands exactly. Since the modes with
-// n = 0 are constant, joining the children conserves the integral of the data
-// with the measure r^(d - 1) dr.
+// of the (orthonormal) parent modes are a_k = int R_{m+2k} u r^(d - 1) dr over
+// the child, so with the coefficients c_j of the data in the child's basis
+// phi_j, a_k = sum_j c_j int R_{m+2k} phi_j r^(d - 1) dr. The integrals follow
+// from the recurrence of the Zernike modes in the parent index k (see
+// `zernike_lower_child_moments` and `zernike_upper_child_moments`), with no
+// quadrature. Since the modes with n = 0 are constant, joining the children
+// conserves the integral of the data with the measure r^(d - 1) dr.
 template <Basis BasisType>
 Matrix zernike_radial_join_matrix(const size_t m, const Mesh<1>& child_mesh,
                                   const SegmentSize child_size,
@@ -891,75 +1114,44 @@ Matrix zernike_radial_join_matrix(const size_t m, const Mesh<1>& child_mesh,
   constexpr size_t d = BasisType == Basis::ZernikeB1   ? 1
                        : BasisType == Basis::ZernikeB2 ? 2
                                                        : 3;
+  constexpr double beta = d - 1.0;
   const size_t child_n_r = child_mesh.extents(0);
   const size_t parent_n_max = 2 * parent_n_r - 2;
-  Matrix result(parent_n_r, child_n_r, 0.0);
-  if (m > parent_n_max) {
-    return result;
+  const bool is_lower_child = child_size == SegmentSize::LowerHalf;
+  const size_t child_n_max = 2 * child_n_r - 2;
+  if (m > parent_n_max or (is_lower_child and m > child_n_max)) {
+    return Matrix(parent_n_r, child_n_r, 0.0);
   }
-  // The integrands have degree at most 2 N_child + 2 N_parent - 2 in r
-  const size_t num_quadrature_points = child_n_r + parent_n_r + 2;
-  const auto [child_x, child_weights] = compute_collocation_points_and_weights<
-      Basis::Legendre, Quadrature::Gauss>(num_quadrature_points);
-  // The matrix that interpolates the data on the child to the quadrature
-  // points (logical coordinates `child_x` of the child)
-  Matrix interpolation{};
-  if (child_size == SegmentSize::LowerHalf) {
-    const size_t child_n_max = 2 * child_n_r - 2;
-    if (m > child_n_max) {
-      return result;
+  const Matrix& child_nodal_to_modal =
+      is_lower_child
+          ? nodal_to_modal_matrix<BasisType, Quadrature::GaussRadauUpper>(
+                child_n_r, m, child_n_max)
+          : nodal_to_modal_matrix(child_mesh);
+  const size_t num_child_modes = child_nodal_to_modal.rows();
+  const size_t num_parent_modes = (parent_n_max - m) / 2 + 1;
+  const std::vector<std::vector<double>> moments =
+      is_lower_child ? zernike_lower_child_moments(beta, d, m, num_parent_modes,
+                                                   num_child_modes)
+                     : zernike_upper_child_moments(beta, d, m, num_parent_modes,
+                                                   num_child_modes);
+  Matrix modal_transfer(num_parent_modes, num_child_modes);
+  for (size_t k = 0; k < num_parent_modes; ++k) {
+    const double norm = zernike_norm(beta, m + 2 * k, m);
+    for (size_t j = 0; j < num_child_modes; ++j) {
+      modal_transfer(k, j) = moments[k][j] / norm;
     }
-    const Matrix& child_nodal_to_modal =
-        nodal_to_modal_matrix<BasisType, Quadrature::GaussRadauUpper>(
-            child_n_r, m, child_n_max);
-    Matrix child_mode_values(num_quadrature_points,
-                             child_nodal_to_modal.rows());
-    for (size_t k = 0; k < child_nodal_to_modal.rows(); ++k) {
-      const DataVector values =
-          compute_basis_function_value<BasisType>(m + 2 * k, m, child_x);
-      for (size_t q = 0; q < num_quadrature_points; ++q) {
-        child_mode_values(q, k) = values[q];
-      }
-    }
-    interpolation = child_mode_values * child_nodal_to_modal;
-  } else {
-    interpolation = interpolation_matrix(child_mesh, child_x);
   }
-  // The quadrature points in the parent, and the measure r^(d - 1) dr with
-  // r = (x_parent + 1) / 2 = (x_child -+ 1) / 4 + 1 / 2 and dr = dx_child / 4
-  const DataVector parent_x = child_size == SegmentSize::LowerHalf
-                                  ? DataVector{0.5 * (child_x - 1.0)}
-                                  : DataVector{0.5 * (child_x + 1.0)};
-  const DataVector child_measure =
-      0.25 * child_weights * pow(0.5 * (parent_x + 1.0), d - 1);
-  // The norms (R_n^m, R_n^m), with a Gauss quadrature over the parent
-  const auto [norm_x, norm_weights] =
-      compute_collocation_points_and_weights<Basis::Legendre,
-                                             Quadrature::Gauss>(2 * parent_n_r);
-  const DataVector norm_measure =
-      0.5 * norm_weights * pow(0.5 * (norm_x + 1.0), d - 1);
   const Mesh<1> parent_mesh{parent_n_r, BasisType, Quadrature::GaussRadauUpper};
   const DataVector& parent_points = collocation_points(parent_mesh);
-  const size_t num_parent_modes = (parent_n_max - m) / 2 + 1;
-  Matrix analysis(num_parent_modes, num_quadrature_points);
   Matrix synthesis(parent_n_r, num_parent_modes);
   for (size_t k = 0; k < num_parent_modes; ++k) {
-    const size_t n = m + 2 * k;
-    const DataVector values_at_quadrature_points =
-        compute_basis_function_value<BasisType>(n, m, parent_x);
-    const double norm =
-        sum(norm_measure *
-            square(compute_basis_function_value<BasisType>(n, m, norm_x)));
-    for (size_t q = 0; q < num_quadrature_points; ++q) {
-      analysis(k, q) = child_measure[q] * values_at_quadrature_points[q] / norm;
-    }
-    const DataVector values_at_parent_points =
-        compute_basis_function_value<BasisType>(n, m, parent_points);
+    const DataVector values =
+        compute_basis_function_value<BasisType>(m + 2 * k, m, parent_points);
     for (size_t i = 0; i < parent_n_r; ++i) {
-      synthesis(i, k) = values_at_parent_points[i];
+      synthesis(i, k) = values[i];
     }
   }
-  return synthesis * analysis * interpolation;
+  return synthesis * modal_transfer * child_nodal_to_modal;
 }
 
 // Projects `num_disks` disks of `source_n_r` x `source_n_phi` points (a
