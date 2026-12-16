@@ -8,7 +8,6 @@
 #include <cmath>
 #include <functional>
 #include <initializer_list>
-#include <numbers>
 #include <ostream>
 #include <type_traits>
 #include <utility>
@@ -109,59 +108,79 @@ void verify_meshes(const Mesh<1>& parent_mesh, const Mesh<1>& child_mesh,
 }
 
 // The projection from a Chebyshev child (covering the half `size` of its
-// parent) to its Chebyshev parent: the L2 projection, with the Chebyshev
-// weight function w(x) = 1 / sqrt(1 - x^2) of the parent, of the data on the
-// child (extended by zero to the other half of the parent) to the polynomials
-// the parent represents. The parent's Chebyshev coefficients are
-// c_k = (T_k, u) / (T_k, T_k) with (f, g) = int f(x) g(x) w(x) dx. The weight
-// is singular at the end x = 1 (x = -1) of the upper (lower) half, so the
-// integrals over the child use x = cos(theta), with theta in [0, pi / 2]
-// ([pi / 2, pi]), where w(x) dx = -d theta and the integrand u(cos(theta))
-// cos(k theta) is a smooth trigonometric polynomial (of frequency at most
-// N_child + N_parent - 2). A Gauss-Legendre quadrature in theta doesn't
-// integrate it exactly, but converges exponentially: with the points used here
-// (more than eight per period of the highest frequency), it is accurate to
-// round-off.
+// parent, or all of it for a p-restriction with `size` Full) to its Chebyshev
+// parent: the (unweighted) L2 projection of the data on the child (extended by
+// zero to the other half of the parent) to the polynomials the parent
+// represents, as for the Legendre basis. The residual is orthogonal to all
+// polynomials of degree less than N_parent with respect to int f(x) g(x) dx,
+// so the projection conserves the unweighted integral int f(x) dx over the
+// parent. The projection is sum_k a_k P_k(x) with the Legendre coefficients
+// a_k = (2k + 1) / 2 sum_j I(k, j) c_j, where c_j are the Chebyshev
+// coefficients of the data on the child and I(k, j) = int P_k(x) T_j(y) dx
+// over the part of the parent the child covers, with y the logical coordinate
+// of the child: y = 2x - 1 on the upper half [0, 1] and y = x for Full. (On
+// the lower half, the integrals are (-1)^(k + j) times those on the upper
+// half.) The integrals follow from a recurrence in k, Bonnet's
+// (k + 1) P_{k+1} = (2k + 1) x P_k - k P_{k-1}:
+//   (k + 1) I(k + 1, j) = (2k + 1) X(k, j) - k I(k - 1, j),
+// where X(k, j) = int x P_k(x) T_j(y) dx follows from
+// y T_j(y) = (T_{j+1}(y) + T_{|j-1|}(y)) / 2: on the upper half, with
+// x = (y + 1) / 2, X(k, j) = (I(k, j + 1) + I(k, |j - 1|)) / 4 + I(k, j) / 2,
+// and for Full, with x = y, X(k, j) = (I(k, j + 1) + I(k, |j - 1|)) / 2. The
+// recurrence starts from I(0, j) = int T_j(y) dx, which for even j is
+// 1 / (1 - j^2) on a half (where dx = dy / 2) and 2 / (1 - j^2) for Full, and
+// 0 for odd j. Each step needs one more column j than the next, so the first
+// row has N_child + N_parent - 1 columns. Unlike a recurrence in j (which
+// multiplies by y = 2x - 1, with |y| up to 3 on the parent), the recurrence
+// in k multiplies by x with |x| <= 1, like evaluating the Legendre polynomials
+// on [-1, 1], so it is stable.
 Matrix chebyshev_child_to_parent_matrix(const Mesh<1>& child_mesh,
                                         const Mesh<1>& parent_mesh,
                                         const SegmentSize size) {
   const size_t n_child = child_mesh.extents(0);
   const size_t n_parent = parent_mesh.extents(0);
-  const size_t num_quadrature_points = 2 * (n_child + n_parent) + 10;
-  const auto [t, t_weights] = compute_collocation_points_and_weights<
-      Basis::Legendre, Quadrature::Gauss>(num_quadrature_points);
-  // The points theta = pi / 4 (t + 1) on the upper half, and theta + pi / 2
-  // on the lower half (with d theta = pi / 4 dt)
-  const double quarter_pi = 0.25 * std::numbers::pi;
-  const DataVector theta =
-      quarter_pi * (t + 1.0) +
-      (size == SegmentSize::LowerHalf ? 2.0 : 0.0) * quarter_pi;
-  const DataVector x_parent = cos(theta);
-  // The logical coordinates of the child: x_parent = (x_child -+ 1) / 2
-  const DataVector x_child = size == SegmentSize::LowerHalf
-                                 ? DataVector{2.0 * x_parent + 1.0}
-                                 : DataVector{2.0 * x_parent - 1.0};
-  const Matrix interpolation = interpolation_matrix(child_mesh, x_child);
-  const DataVector& parent_points = collocation_points(parent_mesh);
-  // result = synthesis * analysis * interpolation, where the analysis matrix
-  // computes the coefficients c_k from the values at the quadrature points
-  Matrix synthesis(n_parent, n_parent);
-  Matrix analysis(n_parent, num_quadrature_points);
-  for (size_t k = 0; k < n_parent; ++k) {
-    const DataVector t_k =
-        compute_basis_function_value<Basis::Chebyshev>(k, x_parent);
-    // (T_k, T_k) = pi for k = 0 and pi / 2 otherwise
-    const double norm = k == 0 ? std::numbers::pi : 0.5 * std::numbers::pi;
-    for (size_t q = 0; q < num_quadrature_points; ++q) {
-      analysis(k, q) = quarter_pi * t_weights[q] * t_k[q] / norm;
-    }
-    const DataVector t_k_at_parent_points =
-        compute_basis_function_value<Basis::Chebyshev>(k, parent_points);
-    for (size_t i = 0; i < n_parent; ++i) {
-      synthesis(i, k) = t_k_at_parent_points[i];
+  const size_t width = n_child + n_parent - 1;
+  const bool full = size == SegmentSize::Full;
+  Matrix integrals(n_parent, width, 0.0);
+  for (size_t j = 0; j < width; j += 2) {
+    const double jj = static_cast<double>(j);
+    integrals(0, j) = (full ? 2.0 : 1.0) / (1.0 - jj * jj);
+  }
+  for (size_t k = 0; k + 1 < n_parent; ++k) {
+    const double kk = static_cast<double>(k);
+    for (size_t j = 0; j + k + 1 < width; ++j) {
+      // Integral of y T_j(y)
+      const double y_term =
+          j == 0 ? integrals(k, 1)
+                 : 0.5 * (integrals(k, j + 1) + integrals(k, j - 1));
+      const double x_term = full ? y_term : 0.5 * (y_term + integrals(k, j));
+      integrals(k + 1, j) = ((2.0 * kk + 1.0) * x_term -
+                             (k == 0 ? 0.0 : kk * integrals(k - 1, j))) /
+                            (kk + 1.0);
     }
   }
-  return synthesis * analysis * interpolation;
+  // Legendre coefficients of the parent from the Chebyshev coefficients of
+  // the child
+  Matrix modal_transfer(n_parent, n_child);
+  for (size_t k = 0; k < n_parent; ++k) {
+    for (size_t j = 0; j < n_child; ++j) {
+      const double sign =
+          (size == SegmentSize::LowerHalf and (k + j) % 2 == 1) ? -1.0 : 1.0;
+      modal_transfer(k, j) =
+          sign * (static_cast<double>(k) + 0.5) * integrals(k, j);
+    }
+  }
+  const DataVector& parent_points = collocation_points(parent_mesh);
+  Matrix legendre_synthesis(n_parent, n_parent);
+  for (size_t k = 0; k < n_parent; ++k) {
+    const DataVector p_k =
+        compute_basis_function_value<Basis::Legendre>(k, parent_points);
+    for (size_t i = 0; i < n_parent; ++i) {
+      legendre_synthesis(i, k) = p_k[i];
+    }
+  }
+  return legendre_synthesis * modal_transfer *
+         nodal_to_modal_matrix(child_mesh);
 }
 }  // namespace
 
@@ -315,9 +334,10 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                                       quadrature_mortar);
 
             // The projection in spectral space is just a truncation
-            // of the modes. For the Chebyshev basis this is the L2 projection
-            // with the Chebyshev weight function, which (unlike the
-            // unweighted L2 projection) does not conserve the integral.
+            // of the modes. (For the Chebyshev basis, restrictions to fewer
+            // points don't get here: truncating Chebyshev modes is the L2
+            // projection with the Chebyshev weight function, which doesn't
+            // conserve the unweighted integral.)
             const auto& spectral_to_grid_element =
                 modal_to_nodal_matrix(mesh_element);
             const auto& grid_to_spectral_mortar =
@@ -356,6 +376,15 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
                              CacheRange<min_points_c, max_points_c + 1>>(
               [compute_matrix](const Quadrature q_parent, const size_t n_parent,
                                const Quadrature q_child, const size_t n_child) {
+                // Restriction to fewer points is the unweighted L2
+                // projection, as for the Legendre basis. Prolongation
+                // (zero-padding the modes) interpolates exactly.
+                if (n_parent < n_child) {
+                  return chebyshev_child_to_parent_matrix(
+                      {n_child, Basis::Chebyshev, q_child},
+                      {n_parent, Basis::Chebyshev, q_parent},
+                      SegmentSize::Full);
+                }
                 return compute_matrix(Basis::Chebyshev, q_parent, n_parent,
                                       Basis::Chebyshev, q_child, n_child);
               });
@@ -381,81 +410,90 @@ const Matrix& projection_matrix_child_to_parent(const Mesh<1>& child_mesh,
     }
 
     case SegmentSize::UpperHalf: {
-      const static auto cache = make_runtime_cache<
-          CacheEnumeration<Quadrature, Quadrature::Gauss,
-                           Quadrature::GaussLobatto>,
-          CacheRange<min_points_l, max_points_l + 1>,
-          CacheEnumeration<Quadrature, Quadrature::Gauss,
-                           Quadrature::GaussLobatto>,
-          CacheRange<min_points_l, max_points_l + 1>>(
-          [](const Quadrature quadrature_element, const size_t extents_element,
-             const Quadrature quadrature_mortar, const size_t extents_mortar) {
-            const Mesh<1> mesh_element(extents_element, Basis::Legendre,
-                                       quadrature_element);
-            const Mesh<1> mesh_mortar(extents_mortar, Basis::Legendre,
-                                      quadrature_mortar);
+      const static auto cache =
+          make_runtime_cache<CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>,
+                             CacheEnumeration<Quadrature, Quadrature::Gauss,
+                                              Quadrature::GaussLobatto>,
+                             CacheRange<min_points_l, max_points_l + 1>>(
+              [](const Quadrature quadrature_element,
+                 const size_t extents_element,
+                 const Quadrature quadrature_mortar,
+                 const size_t extents_mortar) {
+                const Mesh<1> mesh_element(extents_element, Basis::Legendre,
+                                           quadrature_element);
+                const Mesh<1> mesh_mortar(extents_mortar, Basis::Legendre,
+                                          quadrature_mortar);
 
-            // The transformation from the small interval to the large
-            // interval in spectral space.  This is a rearranged
-            // version of the equation given in the header.  This form
-            // was easier to code.
-            const auto spectral_transformation = [](const size_t large_index,
-                                                    const size_t small_index) {
-              ASSERT(large_index >= small_index,
-                     "Above-diagonal entries are zero.  Don't use them.");
-              double result = 1.;
-              for (size_t i = (large_index - small_index) / 2; i > 0; --i) {
-                result = 1 - result *
-                                 static_cast<double>(
-                                     (large_index + small_index + 3 - 2 * i) *
-                                     (large_index + small_index + 2 - 2 * i) *
-                                     (large_index - small_index + 2 - 2 * i) *
-                                     (large_index - small_index + 1 - 2 * i)) /
-                                 static_cast<double>(
-                                     2 * i * (2 * large_index + 1 - 2 * i) *
-                                     (large_index + 2 - 2 * i) *
-                                     (large_index + 1 - 2 * i));
-              }
+                // The transformation from the small interval to the large
+                // interval in spectral space (see the header):
+                //   T_kj = (2k + 1) / 2 int_0^1 P_k(x) P_j(2x - 1) dx,
+                // which vanishes for j > k. The integrals
+                //   I(k, j) = int_0^1 P_k(x) P_j(y) dx,  y = 2x - 1,
+                // are computed with the three-term recurrence of P_k(x) in the
+                // large-interval index k, writing x = (y + 1) / 2 in terms of
+                // the small-interval coordinate y:
+                //   (k + 1) I(k + 1, j) = (2k + 1) X(k, j) - k I(k - 1, j),
+                //   X(k, j) = int_0^1 P_k(x) x P_j(y) dx
+                //     = ((j + 1) I(k, j + 1) + j I(k, j - 1)) / (2 (2j + 1))
+                //       + I(k, j) / 2,
+                // starting from I(0, j) = delta_j0. Since |x| <= 1 on the small
+                // interval, the recurrence is numerically stable. (Evaluating
+                // the closed form in the header loses accuracy to cancellation,
+                // about 1e-10 at 21 points.)
+                Matrix integrals(extents_element, extents_element + 1, 0.);
+                integrals(0, 0) = 1.;
+                for (size_t k = 0; k + 1 < extents_element; ++k) {
+                  const double kk = static_cast<double>(k);
+                  for (size_t j = 0; j <= k + 1; ++j) {
+                    const double jj = static_cast<double>(j);
+                    double x_term = (jj + 1.) * integrals(k, j + 1);
+                    if (j != 0) {
+                      x_term += jj * integrals(k, j - 1);
+                    }
+                    x_term =
+                        x_term / (2. * (2. * jj + 1.)) + 0.5 * integrals(k, j);
+                    integrals(k + 1, j) = (2. * kk + 1.) / (kk + 1.) * x_term;
+                    if (k != 0) {
+                      integrals(k + 1, j) -=
+                          kk / (kk + 1.) * integrals(k - 1, j);
+                    }
+                  }
+                }
 
-              for (size_t i = 1; i <= large_index - small_index; ++i) {
-                result *=
-                    1. + static_cast<double>(large_index + small_index + 1) /
-                             static_cast<double>(i);
-              }
-              result /= pow(2., static_cast<int>(large_index) + 1);
-              return result;
-            };
+                const auto& spectral_to_grid_element =
+                    modal_to_nodal_matrix(mesh_element);
+                const auto& grid_to_spectral_mortar =
+                    nodal_to_modal_matrix(mesh_mortar);
 
-            const auto& spectral_to_grid_element =
-                modal_to_nodal_matrix(mesh_element);
-            const auto& grid_to_spectral_mortar =
-                nodal_to_modal_matrix(mesh_mortar);
+                const auto num_modes =
+                    std::min(extents_element, extents_mortar);
+                Matrix temp(extents_element, num_modes, 0.);
+                for (size_t j = 0; j < num_modes; ++j) {
+                  for (size_t k = j; k < extents_element; ++k) {
+                    const double transformation_entry =
+                        (2. * static_cast<double>(k) + 1.) / 2. *
+                        integrals(k, j);
+                    for (size_t i = 0; i < extents_element; ++i) {
+                      temp(i, j) +=
+                          spectral_to_grid_element(i, k) * transformation_entry;
+                    }
+                  }
+                }
 
-            const auto num_modes = std::min(extents_element, extents_mortar);
-            Matrix temp(extents_element, num_modes, 0.);
-            for (size_t j = 0; j < num_modes; ++j) {
-              for (size_t k = j; k < extents_element; ++k) {
-                const double transformation_entry =
-                    spectral_transformation(k, j);
+                Matrix projection(extents_element, extents_mortar, 0.);
                 for (size_t i = 0; i < extents_element; ++i) {
-                  temp(i, j) +=
-                      spectral_to_grid_element(i, k) * transformation_entry;
+                  for (size_t j = 0; j < extents_mortar; ++j) {
+                    for (size_t k = 0; k < num_modes; ++k) {
+                      projection(i, j) +=
+                          temp(i, k) * grid_to_spectral_mortar(k, j);
+                    }
+                  }
                 }
-              }
-            }
 
-            Matrix projection(extents_element, extents_mortar, 0.);
-            for (size_t i = 0; i < extents_element; ++i) {
-              for (size_t j = 0; j < extents_mortar; ++j) {
-                for (size_t k = 0; k < num_modes; ++k) {
-                  projection(i, j) +=
-                      temp(i, k) * grid_to_spectral_mortar(k, j);
-                }
-              }
-            }
-
-            return projection;
-          });
+                return projection;
+              });
       return cache(parent_mesh.quadrature(0), parent_mesh.extents(0),
                    child_mesh.quadrature(0), child_mesh.extents(0));
     }
@@ -542,8 +580,9 @@ const Matrix& projection_matrix_parent_to_child(const Mesh<1>& parent_mesh,
   verify_meshes(parent_mesh, child_mesh, size);
 
   // Without h-refinement, the element-to-mortar projection for Chebyshev and
-  // Fourier is the same spectral truncation/zero-padding as child_to_parent
-  // with roles swapped. Delegate to avoid duplicating the cached computation.
+  // Fourier is the same as child_to_parent with roles swapped (zero-padding
+  // or, to fewer points, the L2 projection). Delegate to avoid duplicating the
+  // cached computation.
   if (size == SegmentSize::Full and
       (parent_mesh.basis(0) == Basis::Chebyshev or
        parent_mesh.basis(0) == Basis::Fourier or
@@ -681,8 +720,8 @@ std::array<std::reference_wrapper<const Matrix>, Dim> projection_matrices(
       if (source_mesh_slice == target_mesh_slice) {
         // No projection necessary, keep matrix the identity in this dimension
       } else {
-        // p-restriction and p-prolongation are the same (mode
-        // truncation/zero-padding)
+        // p-restriction (the L2 projection, which is mode truncation except
+        // for the Chebyshev basis) and p-prolongation (mode zero-padding)
         gsl::at(projection_matrices, d) = projection_matrix_child_to_parent(
             source_mesh_slice, target_mesh_slice, SegmentSize::Full,
             operand_is_massive);

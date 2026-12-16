@@ -76,11 +76,14 @@
 //   or Chebyshev dimension.
 // - FullSphere: 3D ZernikeB3 full-sphere (ball) meshes.
 //
-// The p-projection truncates (or zero-pads) the modes of the basis, so it is
-// the L2 projection with the weight function of the basis: w(x) = 1 for
-// Legendre, Fourier and spherical harmonics (with the area element of the
-// sphere) and w(x) = 1 / sqrt(1 - x^2) for Chebyshev. Integrals, inner
-// products and norms in these tests use this weight function.
+// The p-projection is the L2 projection with the weight function w(x) = 1
+// (with the area element of the sphere for spherical harmonics), which
+// truncates (or zero-pads) the modes of the Legendre, Fourier and spherical
+// harmonic bases. For the Chebyshev basis it zero-pads the modes, but doesn't
+// truncate them (that would be the L2 projection with the Chebyshev weight
+// function 1 / sqrt(1 - x^2)). Integrals, inner products and norms in these
+// tests use this weight function (they are "weighted" only for Zernike bases,
+// whose measure includes powers of r).
 //
 // Fourier meshes use Equiangular quadrature and, as for AMR, an odd number of
 // points N = 2 M + 1, which represents all harmonics up to M. Spherical
@@ -157,12 +160,20 @@ bool is_at_least_as_fine(const Mesh<Dim>& mesh, const Mesh<Dim>& other) {
   return true;
 }
 
-// Whether the N-point quadrature of a Legendre or Chebyshev mesh integrates
-// polynomials of degree `degree` exactly (with the weight function): up to
-// degree 2 N - 1 (Gauss) or 2 N - 3 (GaussLobatto)
-bool polynomial_quadrature_is_exact(const Quadrature quadrature,
+// Whether interpolating to the N points of a Legendre or Chebyshev mesh keeps
+// the integral of polynomials of degree `degree`, i.e. whether its
+// interpolatory quadrature integrates them exactly: up to degree 2 N - 1
+// (Gauss) or 2 N - 3 (GaussLobatto) for Legendre, and for Chebyshev (whose
+// points are not the Gauss points of the measure dx) up to degree N - 1, or N
+// if N is odd (because the points are symmetric about 0, the interpolation
+// error of a polynomial of degree N is odd if N is odd)
+bool polynomial_quadrature_is_exact(const Basis basis,
+                                    const Quadrature quadrature,
                                     const size_t num_points,
                                     const size_t degree) {
+  if (basis == Basis::Chebyshev) {
+    return degree <= num_points - (num_points % 2 == 1 ? 0 : 1);
+  }
   return degree + (quadrature == Quadrature::Gauss ? 1 : 3) <= 2 * num_points;
 }
 
@@ -241,8 +252,13 @@ constexpr size_t extent_step(const Basis basis) {
   return basis == Basis::Fourier ? 2 : 1;
 }
 
-// The quadrature used to integrate exactly in a dimension with `basis` (see
-// TensorProduct::integration_mesh)
+// The basis and quadrature used to integrate exactly in a dimension with
+// `basis` (see TensorProduct::integration_mesh): the Gauss quadrature of the
+// measure dx for Legendre and Chebyshev
+constexpr Basis integration_basis(const Basis basis) {
+  return basis == Basis::Chebyshev ? Basis::Legendre : basis;
+}
+
 constexpr Quadrature integration_quadrature(const Basis basis) {
   return basis == Basis::Fourier ? Quadrature::Equiangular : Quadrature::Gauss;
 }
@@ -514,6 +530,20 @@ class TensorProduct {
     return true;
   }
 
+  // Whether the projection to `mesh` maps the basis function of mode `k` to
+  // zero, because `mesh` doesn't represent it in a dimension whose basis
+  // functions are orthogonal with the measure of the projection (all but
+  // Chebyshev, see test_basis_functions)
+  bool projects_to_zero(const Mesh<Dim>& mesh, const Mode& k) const {
+    for (size_t d = 0; d < Dim; ++d) {
+      if (gsl::at(bases_, d) != Basis::Chebyshev and
+          k[d] >= num_modes(d, mesh.extents(d))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // A function that evaluates the basis function of a mode at the collocation
   // points of `mesh`
   auto basis_functions(const Mesh<Dim>& mesh) const {
@@ -548,7 +578,8 @@ class TensorProduct {
   // exact), and:
   // - Legendre and Chebyshev: both functions are polynomials of degree at most
   //   N - 1, and their product of degree 2 N - 2 is integrated exactly by the
-  //   N-point Gauss quadrature (exact up to degree 2 N - 1).
+  //   N-point Legendre-Gauss quadrature (exact up to degree 2 N - 1). A
+  //   Chebyshev dimension of this mesh therefore has the Legendre basis.
   // - Fourier: both functions have harmonics up to (N - 1) / 2, and their
   //   product, with harmonics up to N - 1, is integrated exactly by the
   //   N-point Equiangular quadrature (exact up to harmonic N - 1).
@@ -561,25 +592,28 @@ class TensorProduct {
   Mesh<Dim> integration_mesh(const Mesh<Dim>& source,
                              const Mesh<Dim>& target) const {
     std::array<size_t, Dim> extents{};
+    std::array<Basis, Dim> bases{};
     std::array<Quadrature, Dim> quadratures{};
     for (size_t d = 0; d < Dim; ++d) {
       gsl::at(extents, d) = std::max(source.extents(d), target.extents(d));
+      gsl::at(bases, d) = integration_basis(gsl::at(bases_, d));
       gsl::at(quadratures, d) =
           gsl::at(bases_, d) == Basis::Cartoon or
                   gsl::at(bases_, d) == Basis::ZernikeB1
               ? gsl::at(quadratures_, d)
               : integration_quadrature(gsl::at(bases_, d));
     }
-    return Mesh<Dim>{extents, bases_, quadratures};
+    return Mesh<Dim>{extents, bases, quadratures};
   }
 
   // Weights for the integral of a function on `mesh` (from integration_mesh)
-  // times the weight function of the basis in every dimension: the tensor
-  // product of the weights of the quadrature, which include the weight
-  // function. The weighted integral of `data` is `sum(weights * data)`. The
-  // projection treats a Cartoon dimension as a single point, so its weight is
-  // 1. (The volume element of the symmetry, e.g. r^2 for spherical symmetry,
-  // is not part of the weight, as for the Jacobian of any other mesh.)
+  // with the measure of the L2 projection in every dimension (dx for the
+  // Legendre and Chebyshev bases): the tensor product of the weights of the
+  // quadrature, which include any weight function of the measure. The integral
+  // of `data` is `sum(weights * data)`. The projection treats a Cartoon
+  // dimension as a single point, so its weight is 1. (The volume element of
+  // the symmetry, e.g. r^2 for spherical symmetry, is not part of the weight,
+  // as for the Jacobian of any other mesh.)
   DataVector integration_weights(const Mesh<Dim>& mesh) const {
     DataVector weights(mesh.number_of_grid_points(), 1.0);
     for (size_t d = 0; d < Dim; ++d) {
@@ -589,7 +623,7 @@ class TensorProduct {
       const DataVector weights_d =
           gsl::at(bases_, d) == Basis::ZernikeB1
               ? zernike_b1_weights(mesh.extents(d))
-              : with_basis(gsl::at(bases_, d), [&](auto basis_v) {
+              : with_basis(mesh.basis(d), [&](auto basis_v) {
                   constexpr Basis basis = decltype(basis_v)::value;
                   return compute_collocation_points_and_weights<
                              basis, integration_quadrature(basis)>(
@@ -629,9 +663,9 @@ class TensorProduct {
           return false;
         }
       } else {
-        if (not polynomial_quadrature_is_exact(gsl::at(quadratures_, d),
-                                               target.extents(d),
-                                               source.extents(d) - 1)) {
+        if (not polynomial_quadrature_is_exact(
+                gsl::at(bases_, d), gsl::at(quadratures_, d), target.extents(d),
+                source.extents(d) - 1)) {
           return false;
         }
       }
@@ -1015,6 +1049,13 @@ class SphericalShell {
            std::get<1>(mode) <= l_max(mesh);
   }
 
+  // See TensorProduct::projects_to_zero
+  static bool projects_to_zero(const Mesh<3>& mesh, const Mode& mode) {
+    return std::get<1>(mode) > l_max(mesh) or
+           (I1Basis != Basis::Chebyshev and
+            std::get<0>(mode) >= mesh.extents(0));
+  }
+
   static auto basis_functions(const Mesh<3>& mesh) {
     return [r = collocation_points(mesh.slice_through(0)),
             &y = ylm_values(l_max(mesh))](const Mode& mode) {
@@ -1031,21 +1072,22 @@ class SphericalShell {
     };
   }
 
-  // Gauss quadrature in the radial dimension (see TensorProduct) and the
-  // sphere mesh in the angular dimensions (see SphericalSurface)
+  // Legendre-Gauss quadrature in the radial dimension (see TensorProduct) and
+  // the sphere mesh in the angular dimensions (see SphericalSurface)
   static Mesh<3> integration_mesh(const Mesh<3>& source,
                                   const Mesh<3>& target) {
     return Mesh<3>{
         {{std::max(source.extents(0), target.extents(0)),
           std::max(source.extents(1), target.extents(1)),
           std::max(source.extents(2), target.extents(2))}},
-        bases::spherical_shell<I1Basis>,
+        bases::spherical_shell<Basis::Legendre>,
         {{Quadrature::Gauss, Quadrature::Gauss, Quadrature::Equiangular}}};
   }
 
   static DataVector integration_weights(const Mesh<3>& mesh) {
     const DataVector radial_weights =
-        compute_collocation_points_and_weights<I1Basis, Quadrature::Gauss>(
+        compute_collocation_points_and_weights<Basis::Legendre,
+                                               Quadrature::Gauss>(
             mesh.extents(0))
             .second;
     const DataVector angular_weights = spherical_surface_weights(l_max(mesh));
@@ -1060,7 +1102,8 @@ class SphericalShell {
   }
 
   bool quadrature_is_exact(const Mesh<3>& source, const Mesh<3>& target) const {
-    return polynomial_quadrature_is_exact(radial_quadrature_, target.extents(0),
+    return polynomial_quadrature_is_exact(I1Basis, radial_quadrature_,
+                                          target.extents(0),
                                           source.extents(0) - 1) and
            ylm_quadrature_is_exact(l_max(source), l_max(target));
   }
@@ -1404,6 +1447,12 @@ class FullCylinder {
            mode[3] < mesh.extents(2);
   }
 
+  // See TensorProduct::projects_to_zero
+  static bool projects_to_zero(const Mesh<3>& mesh, const Mode& mode) {
+    return not disk_represents(disk(mesh), {{mode[0], mode[1], mode[2]}}) or
+           (I1Basis != Basis::Chebyshev and mode[3] >= mesh.extents(2));
+  }
+
   static auto basis_functions(const Mesh<3>& mesh) {
     return [disk_basis_functions = disk_basis_functions(disk(mesh)),
             z = collocation_points(mesh.slice_through(2))](const Mode& mode) {
@@ -1421,14 +1470,14 @@ class FullCylinder {
     };
   }
 
-  // The disk with the larger extents (see Disk) and Gauss quadrature in the
-  // third dimension (see TensorProduct)
+  // The disk with the larger extents (see Disk) and Legendre-Gauss quadrature
+  // in the third dimension (see TensorProduct)
   static Mesh<3> integration_mesh(const Mesh<3>& source,
                                   const Mesh<3>& target) {
     return Mesh<3>{{{std::max(source.extents(0), target.extents(0)),
                      std::max(source.extents(1), target.extents(1)),
                      std::max(source.extents(2), target.extents(2))}},
-                   bases::full_cylinder<I1Basis>,
+                   bases::full_cylinder<Basis::Legendre>,
                    {{Quadrature::GaussRadauUpper, Quadrature::Equiangular,
                      Quadrature::Gauss}}};
   }
@@ -1436,7 +1485,8 @@ class FullCylinder {
   static DataVector integration_weights(const Mesh<3>& mesh) {
     const DataVector weights_disk = disk_weights(disk(mesh));
     const DataVector weights_z =
-        compute_collocation_points_and_weights<I1Basis, Quadrature::Gauss>(
+        compute_collocation_points_and_weights<Basis::Legendre,
+                                               Quadrature::Gauss>(
             mesh.extents(2))
             .second;
     DataVector weights(mesh.number_of_grid_points());
@@ -1450,7 +1500,8 @@ class FullCylinder {
 
   bool quadrature_is_exact(const Mesh<3>& source, const Mesh<3>& target) const {
     return disk_quadrature_is_exact(disk(source), disk(target)) and
-           polynomial_quadrature_is_exact(third_quadrature_, target.extents(2),
+           polynomial_quadrature_is_exact(I1Basis, third_quadrature_,
+                                          target.extents(2),
                                           source.extents(2) - 1);
   }
 
@@ -1784,19 +1835,40 @@ void test_roundtrip(const Family& family,
 }
 
 // Projecting a basis function of the source mesh to the target mesh gives the
-// basis function if the target mesh represents it, and zero otherwise.
+// basis function if the target mesh represents it, and zero if the target
+// doesn't represent it in a dimension whose basis functions are orthogonal with
+// the measure of the projection. In a Chebyshev dimension they aren't (the
+// projection is the L2 projection with the measure dx, not with the Chebyshev
+// weight function), so the projection of T_k with k >= N_t isn't zero; the
+// projection of those modes is checked by test_galerkin_orthogonality.
 template <typename Family, typename Generator>
 void test_basis_functions(const Family& family,
                           const gsl::not_null<Generator*> generator) {
   INFO("Projection of basis functions");
   using Mode = typename Family::Mode;
+  // Families without a projects_to_zero have only orthogonal bases
+  const auto projects_to_zero = [&family](const Mesh<Family::dim>& target,
+                                          const Mode& mode) {
+    if constexpr (requires { family.projects_to_zero(target, mode); }) {
+      return family.projects_to_zero(target, mode);
+    } else {
+      return not family.represents(target, mode);
+    }
+  };
   for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
     CAPTURE(source);
     CAPTURE(target);
-    // All basis functions of the source mesh at once
-    const auto modes = family.modes(source);
+    // All basis functions of the source mesh at once, except those whose
+    // projection isn't known (see above)
+    std::vector<Mode> modes{};
+    for (const auto& mode : family.modes(source)) {
+      if (family.represents(target, mode) or projects_to_zero(target, mode)) {
+        modes.push_back(mode);
+      }
+    }
     if (modes.empty()) {
-      // Odd functions in a ZernikeB1 dimension with a single point
+      // Odd functions in a ZernikeB1 dimension with a single point, or only
+      // modes whose projection isn't known
       continue;
     }
     const DataVector projected_data =
@@ -1832,9 +1904,11 @@ void test_prolongation_is_interpolation(
   }
 }
 
-// Projection keeps the weighted integral over the element (the integral for
-// Legendre, Fourier and spherical harmonics), whether the target has more or
-// fewer points than the source, because it keeps the lowest (constant) mode.
+// Projection keeps the weighted integral over the element (the integral, except
+// for Zernike bases), whether the target has more or fewer points than the
+// source, because the error of the L2 projection is orthogonal to constants
+// (for the bases whose projection truncates the modes, it keeps the lowest,
+// constant, mode).
 //
 // As a control, interpolating to a coarser mesh does not (generically) keep the
 // weighted integral. This only holds if the target quadrature cannot integrate
@@ -1873,39 +1947,6 @@ void test_integral_is_conserved(const Family& family,
                               target) -
                      source_integral) > 1.e-8);
     }
-  }
-}
-
-// For Chebyshev, projecting to a coarser mesh does not (generically) keep the
-// unweighted integral: it drops the modes T_k with N_t <= k < N_s in a
-// Chebyshev dimension, and T_k has a nonzero integral for even k. (Dropping
-// modes in the other dimensions keeps the unweighted integral.)
-template <size_t Dim, typename Generator>
-void test_chebyshev_unweighted_integral(
-    const TensorProduct<Dim>& family,
-    const gsl::not_null<Generator*> generator) {
-  INFO("Chebyshev projection does not conserve the unweighted integral");
-  for (const auto& [source, target] : family.mesh_pairs(generator, false)) {
-    bool drops_even_mode = false;
-    for (size_t d = 0; d < Dim; ++d) {
-      if (gsl::at(family.bases(), d) != Basis::Chebyshev) {
-        continue;
-      }
-      for (size_t k = target.extents(d); k < source.extents(d); ++k) {
-        drops_even_mode = drops_even_mode or k % 2 == 0;
-      }
-    }
-    if (not drops_even_mode or family.modes(source).empty()) {
-      continue;
-    }
-    CAPTURE(source);
-    CAPTURE(target);
-    const DataVector source_data = family.random_data(source, generator);
-    // The quadrature of each mesh computes the unweighted integral of the
-    // polynomial represented by its data exactly
-    CHECK(std::abs(definite_integral(
-                       p_project(family, source_data, source, target), target) -
-                   definite_integral(source_data, source)) > 1.e-8);
   }
 }
 
@@ -2128,11 +2169,6 @@ void test_tensor_product(const TensorProduct<Dim>& family,
     // function test checks that functions representable on both meshes are
     // projected exactly.
     test_monomials_exact(family, generator);
-  }
-  if (alg::any_of(family.bases(), [](const Basis basis) {
-        return basis == Basis::Chebyshev;
-      })) {
-    test_chebyshev_unweighted_integral(family, generator);
   }
   test_family(family, generator);
 }

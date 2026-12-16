@@ -51,21 +51,19 @@ bool needs_projection(const Mesh<Dim>& mesh1, const Mesh<Dim>& mesh2,
  * `projection_matrix_parent_to_child` as a "prolongation operator".
  *
  * \par Chebyshev basis
- * Without h-refinement (`size` is `Full`) the projection truncates (or
- * zero-pads) the Chebyshev modes, which is the L2 projection with the
- * Chebyshev weight function \f$1/\sqrt{1-x^2}\f$. Unlike the (unweighted) L2
- * projection used for the Legendre basis, it therefore does not conserve the
- * integral \f$\int f(x) \mathrm{d}x\f$ when restricting to fewer points, but
- * the weighted integral \f$\int f(x) / \sqrt{1-x^2} \mathrm{d}x\f$. With
- * h-refinement, the projection from a parent to a child (with at least as
- * many points) interpolates, as for the Legendre basis. The projection from a
- * child to its parent is the L2 projection, with the Chebyshev weight function
- * of the parent, of the data on the child (extended by zero to the other half
- * of the parent) to the polynomials the parent represents. Joining children
- * (adding the projections from each child) therefore conserves the weighted
- * integral over the parent, and recovers the data on the parent after a split.
- * For massive operands it is the transpose of the projection from the parent
- * to the child, as for the Legendre basis.
+ * Projections to at least as many points (p-prolongation, which zero-pads the
+ * Chebyshev modes, and the projection from a parent to a child) interpolate,
+ * as for the Legendre basis. Projections to fewer points (p-restriction) and
+ * from a child to its parent are the (unweighted) L2 projection, as for the
+ * Legendre basis, of the data (on a child extended by zero to the other half
+ * of the parent) to the polynomials the target represents. They therefore
+ * conserve the integral \f$\int f(x) \mathrm{d}x\f$, which simply
+ * truncating the Chebyshev modes (the L2 projection with the Chebyshev weight
+ * function \f$1/\sqrt{1-x^2}\f$) would not. Joining children (adding the
+ * projections from each child) conserves the integral over the parent, and
+ * recovers the data on the parent after a split. For massive operands the
+ * restriction is the transpose of the prolongation, as for the Legendre
+ * basis.
  *
  * \par Massive quantities
  * If the quantity that should be projected is not a function over the
@@ -87,6 +85,13 @@ bool needs_projection(const Mesh<Dim>& mesh1, const Mesh<Dim>& mesh2,
  * T_{jk} = \frac{2 j + 1}{2} 2^j \sum_{n=0}^{j-k} \binom{j}{k+n}
  * \binom{(j + k + n - 1)/2}{j} \frac{(k + n)!^2}{(2 k + n + 1)! n!}
  * \f}
+ *
+ * which equals \f$\frac{2 j + 1}{2} \int_0^1 P_j(x) P_k(2 x - 1)
+ * \mathrm{d}x\f$. Evaluating this sum in floating point loses accuracy to
+ * cancellation (about \f$10^{-10}\f$ at 21 points), so the matrix is instead
+ * computed with the three-term recurrence of \f$P_j(x)\f$ in \f$j\f$, writing
+ * \f$x\f$ in terms of the coordinate \f$2 x - 1\f$ of the upper half. This is
+ * numerically stable because \f$|x| \le 1\f$ on the half interval.
  *
  * \note This and the other matrix-returning projection functions in this file
  * (projection_matrix_parent_to_child(), projection_matrices()) only support

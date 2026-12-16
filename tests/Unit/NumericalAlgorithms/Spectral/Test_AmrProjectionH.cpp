@@ -1680,37 +1680,26 @@ void test_split_cases(const gsl::not_null<Generator*> generator) {
 }
 
 // Joining Legendre or Chebyshev children with any extents (fewer, as many, or
-// more points than the parent) is the L2 projection of the piecewise data on
-// the children to the parent, with the weight function of the basis: the error
-// is orthogonal to the basis functions (P_k or T_k) with k < N of the parent.
-// (With k = 0, the join conserves the (weighted) integral.) For massive
-// operands, the projection from a child to the parent is the transpose of the
-// projection from the parent to the child.
+// more points than the parent) is the (unweighted) L2 projection of the
+// piecewise data on the children to the parent: the error is orthogonal, with
+// respect to int f(x) g(x) dx, to the basis functions (P_k or T_k) with k < N
+// of the parent. (With k = 0, the join conserves the unweighted integral.) For
+// massive operands, the projection from a child to the parent is the transpose
+// of the projection from the parent to the child.
 template <typename Generator>
 void test_joins(const gsl::not_null<Generator*> generator) {
   INFO("Joining children");
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
   for (const auto basis : {Basis::Legendre, Basis::Chebyshev}) {
     // Points and weights on each half of the parent (x in [-1, 0] and [0, 1])
-    // that integrate the inner products exactly (Legendre) or to round-off
-    // (Chebyshev, where x = cos(theta) removes the singularity of the weight
-    // function 1 / sqrt(1 - x^2) at the end of the half)
-    const auto quadrature_on_half = [&basis](const SegmentSize size,
-                                             const size_t num_points) {
+    // that integrate the (polynomial) inner products exactly
+    const auto quadrature_on_half = [](const SegmentSize size,
+                                       const size_t num_points) {
       const auto [t, weights] =
           compute_collocation_points_and_weights<Basis::Legendre,
                                                  Quadrature::Gauss>(num_points);
       const double sign = size == SegmentSize::LowerHalf ? -1.0 : 1.0;
-      if (basis == Basis::Legendre) {
-        return std::pair{DataVector{0.5 * (t + sign)},
-                         DataVector{0.5 * weights}};
-      }
-      const double quarter_pi = 0.25 * std::numbers::pi;
-      return std::pair{
-          DataVector{
-              cos(quarter_pi * (t + 1.0) +
-                  (size == SegmentSize::LowerHalf ? 2.0 : 0.0) * quarter_pi)},
-          DataVector{quarter_pi * weights}};
+      return std::pair{DataVector{0.5 * (t + sign)}, DataVector{0.5 * weights}};
     };
     const auto basis_function = [&basis](const size_t k, const DataVector& x) {
       return basis == Basis::Legendre
